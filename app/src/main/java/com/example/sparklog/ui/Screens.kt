@@ -110,7 +110,7 @@ import java.util.Locale
 @Composable
 fun SparkLogRoot(initialDay: LocalDate?, initialTab: String?, vm: MainVm = viewModel()) {
     var tab by rememberSaveable { mutableIntStateOf(if (initialTab == "todo") 3 else 0) }
-    var jobsSection by rememberSaveable { mutableIntStateOf(0) } // 0 jobs, 1 customers, 2 drive, 3 materials
+    var jobsSection by rememberSaveable { mutableIntStateOf(0) } // 0 jobs, 1 customers, 2 trips, 3 materials, 4 invoices
     var day by rememberSaveable { mutableStateOf(initialDay?.toString()) }
     var openJob by rememberSaveable { mutableStateOf<String?>(null) }
     var materialsJob by rememberSaveable { mutableStateOf<String?>(null) } // job id or NO_JOB
@@ -198,8 +198,8 @@ fun SparkLogRoot(initialDay: LocalDate?, initialTab: String?, vm: MainVm = viewM
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
 fun JobsHub(vm: MainVm, section: Int, onSection: (Int) -> Unit, onOpenJob: (String) -> Unit, onOpenMaterials: (String) -> Unit) {
-    val titles = listOf("Jobs", "Customers", "Trips", "Materials") // indexed by section id
-    val order = listOf(0, 3, 2, 1) // order shown: Jobs, Materials, Trips, Customers
+    val titles = listOf("Jobs", "Customers", "Trips", "Materials", "Invoices") // indexed by section id
+    val order = listOf(0, 3, 4, 2, 1) // order shown: Jobs, Materials, Invoices, Trips, Customers
     Column(Modifier.fillMaxSize()) {
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
             order.forEachIndexed { pos, id ->
@@ -216,6 +216,7 @@ fun JobsHub(vm: MainVm, section: Int, onSection: (Int) -> Unit, onOpenJob: (Stri
                 0 -> JobsScreen(vm, onOpenJob)
                 1 -> CustomersScreen(vm)
                 2 -> DriveScreen(vm)
+                4 -> InvoicesScreen(vm)
                 else -> MaterialsScreen(vm, onOpenMaterials)
             }
         }
@@ -640,6 +641,8 @@ fun DayScreen(vm: MainVm, date: LocalDate, onBack: () -> Unit) {
         },
     ) { padding ->
         Column(Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
+            JobInvoiceCard(vm, job)
+
             SectionHeader("Work", "${fmt(work.sumOf { it.hours })} h") { dialog = "newWork" }
             work.forEach { w ->
                 ListItem(
