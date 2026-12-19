@@ -115,3 +115,16 @@ The app asks the server for its sync version before every sync (`API_VERSION` in
 - Reminder time is set by typing hour and minute; no time picker.
 - No app icon.
 - Prices from the price list are only searchable while the server is reachable.
+
+### Matching invoice lines to jobs
+
+The server suggests a job for every supplier-invoice order and lets the app confirm it:
+
+- A buyer reference that is exactly an existing SparkLog job number is matched automatically.
+- A job number inside other text, or a customer name in the reference, is only a suggestion.
+- Amounts, dates, suppliers and invoice numbers are never used to match.
+- Your own choices (a whole order, one line, a split between jobs, "no job") are stored against the line itself and
+  survive a re-sync or a parser update. Credits are negative lines and reduce the job's cost.
+
+Endpoints (token required): `GET /invoices/list?state=open|matched|failed|all`, `GET /invoices/job?jobId=`,
+`GET /invoices/pdf?id=` (read-only, checksum verified) and `POST /invoices/assign`.

@@ -28,6 +28,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # also under python -I
 import catalog  # noqa: E402
 import bokforing  # noqa: E402
+import matching  # noqa: E402
 
 MAX_BODY = 5 * 1024 * 1024
 
@@ -211,8 +212,87 @@ class Handler(BaseHTTPRequestHandler):
         supplied = header[7:] if header.startswith("Bearer ") else ""
         return hmac.compare_digest(supplied.encode(), self.token.encode())
 
+    def _invoice_db(self):
+        """The invoice mirror, opened for one request; sends the error and returns None when it cannot be used."""
+        if not self._authorized():
+            self._send(401, {"error": "unauthorized"})
+            return None
+        if not Handler.invoices_db_path:
+            self._send(404, {"error": "invoice link is not set up on the server"})
+            return None
+        return matching.open_db(bokforing.open_db(Handler.invoices_db_path))
+
+    def _jobs_customers(self):
+        with lock:
+            jobs = [dict(r) for r in self.db.execute(
+                "SELECT id, number, customerId, title, reference, finished, deleted FROM jobs WHERE deleted = 0")]
+            customers = [dict(r) for r in self.db.execute("SELECT id, name, finished, deleted FROM customers WHERE deleted = 0")]
+        return jobs, customers
+
+    def _invoices_get(self, path, qs):
+        db = self._invoice_db()
+        if db is None:
+            return
+        try:
+            def num(name, default, lo, hi):
+                try:
+                    return max(lo, min(hi, int(qs.get(name, [default])[0])))
+                except ValueError:
+                    return default
+            if path == "/invoices/list":
+                jobs, customers = self._jobs_customers()
+                one = qs.get("id", [""])[0]
+                return self._send(200, matching.list_invoices(
+                    db, jobs, customers, state=qs.get("state", ["open"])[0], limit=num("limit", 30, 1, 100),
+                    offset=num("offset", 0, 0, 100000), ext_id=int(one) if one.isdigit() else None))
+            if path == "/invoices/job":
+                jobs, customers = self._jobs_customers()
+                return self._send(200, matching.job_costs(db, qs.get("jobId", [""])[0], jobs, customers))
+            if path == "/invoices/pdf":
+                one = qs.get("id", [""])[0]
+                row = db.execute("SELECT sha256 FROM ext_invoices WHERE source='belb' AND ext_id=?",
+                                 (int(one) if one.isdigit() else -1,)).fetchone()
+                if not row or not row["sha256"]:
+                    return self._send(404, {"error": "no such document"})
+                try:
+                    data = bokforing.Client().pdf(int(one), row["sha256"])  # read-only, checksum verified
+                except bokforing.ApiError as e:
+                    return self._send(502, {"error": str(e)})
+                self.send_response(200)
+                self.send_header("Content-Type", "application/pdf")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                return self.wfile.write(data)
+            self._send(404, {"error": "not found"})
+        finally:
+            db.close()
+
+    def _invoices_assign(self):
+        db = self._invoice_db()
+        if db is None:
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length <= 0 or length > 256 * 1024:
+                return self._send(413, {"error": "bad body size"})
+            body = json.loads(self.rfile.read(length))
+            jobs, _ = self._jobs_customers()
+            try:
+                out = matching.assign(db, jobs, int(body["extId"]), entries=body.get("entries"),
+                                      order_idx=body.get("orderIdx"), job_id=body.get("jobId"),
+                                      clear_keys=body.get("clear"))
+            except matching.AssignError as e:
+                return self._send(400, {"error": str(e)})
+            self._send(200, out)
+        except (ValueError, KeyError, TypeError) as e:
+            self._send(400, {"error": f"bad request: {e}"})
+        finally:
+            db.close()
+
     def do_GET(self):
         url = urllib.parse.urlparse(self.path)
+        if url.path in ("/invoices/list", "/invoices/job", "/invoices/pdf"):
+            return self._invoices_get(url.path, urllib.parse.parse_qs(url.query))
         if url.path == "/health":
             return self._send(200, {"ok": True, "api": API_VERSION})
         if url.path == "/upload":
@@ -299,6 +379,13 @@ class Handler(BaseHTTPRequestHandler):
             for table in TABLES:
                 self.db.execute(f"DELETE FROM {table}")
             self.db.commit()
+        if Handler.invoices_db_path:  # choices made against the deleted jobs; the invoices themselves are kept
+            idb = matching.open_db(bokforing.open_db(Handler.invoices_db_path))
+            try:
+                with idb:
+                    idb.execute("DELETE FROM ext_alloc")
+            finally:
+                idb.close()
         self._send(200, {"ok": True, "backup": os.path.basename(backup)})
 
     def do_POST(self):
@@ -314,6 +401,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(404, {"error": "invoice link is not set up on the server"})
             bokforing.wake.set()
             return self._send(200, {"ok": True})
+        if url.path == "/invoices/assign":
+            return self._invoices_assign()
         if url.path == "/admin/reset":
             return self._reset()
         if self.path != "/sync":
@@ -356,8 +445,9 @@ def main():
         import mailimport  # optional: only needed for email invoice import
         mailimport.start_background(db_path, lambda rows: store(Handler.db, rows))
         print("Invoice import from mailbox enabled", flush=True)
-    if bokforing.enabled():
+    if bokforing.enabled() or os.path.exists(bokforing._db_path()):
         Handler.invoices_db_path = bokforing._db_path()
+    if bokforing.enabled():
         bokforing.start_background(Handler.invoices_db_path)
         print("Invoice link to the accounting system enabled (read-only)", flush=True)
     host = os.environ.get("SPARKLOG_HOST", "0.0.0.0")
