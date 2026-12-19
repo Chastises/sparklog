@@ -228,6 +228,15 @@ def main():
         post({"since": 0, "jobs": [fresh]})
         assert post({"since": 0})["jobs"][0]["number"] == 1001
 
+        # accounting invoice link: needs the token, and is "not set up" when there is no key/API configured
+        for method, path in (("GET", "/invoices/status"), ("POST", "/invoices/sync")):
+            for hdr, code in (({}, 401), ({"Authorization": f"Bearer {TOKEN}"}, 404)):
+                r = urllib.request.Request(BASE + path, data=b"" if method == "POST" else None, method=method, headers=hdr)
+                try:
+                    urllib.request.urlopen(r); raise AssertionError("expected an error")
+                except urllib.error.HTTPError as err:
+                    assert err.code == code, (path, err.code)
+
         print("all server tests passed")
     finally:
         proc.terminate()

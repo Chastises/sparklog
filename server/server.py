@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))  # also under python -I
 import catalog  # noqa: E402
+import bokforing  # noqa: E402
 
 MAX_BODY = 5 * 1024 * 1024
 
@@ -192,6 +193,7 @@ class Handler(BaseHTTPRequestHandler):
     db = None
     token = ""
     clock = 0
+    invoices_db_path = None  # set when the accounting invoice link is on
 
     def log_message(self, fmt, *args):
         print("%s %s" % (self.address_string(), fmt % args), flush=True)
@@ -220,6 +222,16 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             return self.wfile.write(body)
+        if url.path == "/invoices/status":
+            if not self._authorized():
+                return self._send(401, {"error": "unauthorized"})
+            if not Handler.invoices_db_path:
+                return self._send(404, {"error": "invoice link is not set up on the server"})
+            db = bokforing.open_db(Handler.invoices_db_path)
+            try:
+                return self._send(200, bokforing.status(db))
+            finally:
+                db.close()
         if url.path in ("/catalog/search", "/catalog/item"):
             if not self._authorized():
                 return self._send(401, {"error": "unauthorized"})
@@ -295,6 +307,13 @@ class Handler(BaseHTTPRequestHandler):
             if not self._authorized():
                 return self._send(401, {"error": "unauthorized"})
             return self._upload_catalog(url.query)
+        if url.path == "/invoices/sync":
+            if not self._authorized():
+                return self._send(401, {"error": "unauthorized"})
+            if not Handler.invoices_db_path:
+                return self._send(404, {"error": "invoice link is not set up on the server"})
+            bokforing.wake.set()
+            return self._send(200, {"ok": True})
         if url.path == "/admin/reset":
             return self._reset()
         if self.path != "/sync":
@@ -337,6 +356,10 @@ def main():
         import mailimport  # optional: only needed for email invoice import
         mailimport.start_background(db_path, lambda rows: store(Handler.db, rows))
         print("Invoice import from mailbox enabled", flush=True)
+    if bokforing.enabled():
+        Handler.invoices_db_path = bokforing._db_path()
+        bokforing.start_background(Handler.invoices_db_path)
+        print("Invoice link to the accounting system enabled (read-only)", flush=True)
     host = os.environ.get("SPARKLOG_HOST", "0.0.0.0")
     port = int(os.environ.get("SPARKLOG_PORT", "8787"))
     print(f"SparkLog server listening on {host}:{port}", flush=True)

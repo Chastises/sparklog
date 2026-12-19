@@ -88,6 +88,22 @@ Notes on Home: any number of notes, each with a title, synced to the server and 
 
 Development reset: Admin has a "Reset all data" button (type RESET to confirm). It makes the server save a backup copy of its database (`sparklog.db.bak-<time>` next to it), empties the server and the phone, and job numbers restart at 1001. Needs a server that has this endpoint.
 
+## Supplier invoices from the accounting system
+
+SparkLog does not fetch invoices from email itself any more (the old mailbox import in `mailimport.py` is off unless
+`SPARKLOG_IMAP_HOST` is set, and is being replaced). The accounting system (BELB) owns the invoices and offers a
+read-only Invoice API. SparkLog reads it, keeps its own copy of the metadata and text in `invoices.db`, and never writes
+to the accounting system. It is on automatically when `/etc/sparklog/secrets/invoice_api_key` exists (or
+`SPARKLOG_INVOICE_API` is set); the sync runs every 5 minutes. TLS verification is always on.
+
+Test it on the server (read-only):
+
+    sparklog-invoices check                      # connects, counts documents by supplier and type
+    sparklog-invoices sync                       # one sync into invoices.db
+    sparklog-invoices sample /root/samples.txt   # text of one invoice per supplier, to tune the line parsers
+
+Matching invoices to jobs and turning invoice lines into materials comes next, once real invoice text has been checked.
+
 ## Version check
 
 The app asks the server for its sync version before every sync (`API_VERSION` in `server/server.py`, `SYNC_API` in `SyncWorker.kt`). If they differ it does not sync and says which side to update: the server (run the install command again) or the app (Obtainium). Bump both numbers whenever a synced field is added or changed. A server from before this check counts as version 0, so it asks you to update it.

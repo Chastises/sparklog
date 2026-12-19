@@ -12,7 +12,7 @@ apt-get update -qq
 apt-get install -y -qq python3 poppler-utils curl openssl >/dev/null
 
 mkdir -p "$DIR"
-for f in server.py catalog.py invoice.py mailimport.py; do
+for f in server.py catalog.py invoice.py mailimport.py bokforing.py; do
   curl -fsSL "$BASE/$f" -o "$DIR/$f"
 done
 
@@ -41,6 +41,14 @@ cat > /usr/local/bin/sparklog-import <<WRAP
 cd $DIR && python3 catalog.py import "\$1" --supplier "\${2:-}" --db $DIR/catalog.db
 WRAP
 chmod +x /usr/local/bin/sparklog-import
+
+cat > /usr/local/bin/sparklog-invoices <<WRAP
+#!/bin/bash
+# Usage: sparklog-invoices check | sync | sample FILE [N]   (read-only link to the accounting system)
+set -a; . $ENVFILE; set +a
+cd $DIR && python3 bokforing.py "\$@"
+WRAP
+chmod +x /usr/local/bin/sparklog-invoices
 
 systemctl daemon-reload
 systemctl enable sparklog >/dev/null 2>&1

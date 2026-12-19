@@ -1,0 +1,364 @@
+"""Read-only link to the BELB accounting system's Invoice API.
+
+The accounting system owns the supplier invoices (it fetches them from email, stores the PDFs,
+extracts text and metadata). SparkLog only *reads* them through the API and keeps its own mirror
+of the metadata and text in `invoices.db`, so matching them to jobs never touches the accounting
+system. Nothing here writes to the accounting system, and absent documents are never deleted.
+
+Settings (environment):
+  SPARKLOG_INVOICE_API       base URL, default https://invoice-api.lan
+  SPARKLOG_INVOICE_KEY_FILE  default /etc/sparklog/secrets/invoice_api_key (read here, never logged)
+  SPARKLOG_INVOICE_INTERVAL  seconds between syncs, default 300
+  SPARKLOG_INVOICES_DB       default invoices.db next to the main database
+
+Run by hand (see `sparklog-invoices`):
+  python3 bokforing.py check              test the connection, count documents by supplier and type
+  python3 bokforing.py sync               run one sync into the local mirror
+  python3 bokforing.py sample FILE [N]    write the text of one invoice per supplier (max N) to FILE
+
+TLS verification is always on. Invoice text is never written to the log.
+"""
+import hashlib
+import json
+import os
+import socket
+import sqlite3
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+
+DEFAULT_BASE = "https://invoice-api.lan"
+DEFAULT_KEY_FILE = "/etc/sparklog/secrets/invoice_api_key"
+PAGE = 500
+TEXT_BUDGET = 200  # documents whose text is fetched per sync cycle, so one cycle stays short
+RETRY_BACKOFF = (1, 2, 4)  # seconds between attempts on 5xx / connection trouble
+
+
+def log(msg):
+    print(f"[invoices] {msg}", flush=True)
+
+
+class ApiError(Exception):
+    """A readable reason the accounting API could not be used."""
+
+    def __init__(self, message, code=None):
+        super().__init__(message)
+        self.code = code
+
+
+HTTP_MESSAGES = {
+    401: "The accounting API rejected the key. Check /etc/sparklog/secrets/invoice_api_key.",
+    403: "The accounting API refused this server (network or access policy).",
+    404: "Not found on the accounting API (document or endpoint missing).",
+    409: "The accounting API reports a PDF integrity failure. The PDF was not imported.",
+    422: "The accounting API says the request parameters are invalid.",
+}
+
+
+class Client:
+    def __init__(self, base=None, key_file=None, sleep=time.sleep, timeout=30):
+        self.base = (base or os.environ.get("SPARKLOG_INVOICE_API") or DEFAULT_BASE).rstrip("/")
+        self.key_file = key_file or os.environ.get("SPARKLOG_INVOICE_KEY_FILE") or DEFAULT_KEY_FILE
+        self.sleep = sleep
+        self.timeout = timeout
+
+    def _key(self):
+        try:
+            with open(self.key_file, "r", encoding="utf-8") as f:
+                key = f.read().strip()
+        except OSError as e:
+            raise ApiError(f"Cannot read the API key file {self.key_file}: {e.strerror or e}")
+        if not key:
+            raise ApiError(f"The API key file {self.key_file} is empty")
+        return key
+
+    def request(self, path):
+        """GET path, returns bytes. Retries 5xx and connection trouble a few times; other errors raise at once."""
+        req = urllib.request.Request(self.base + path, headers={"Authorization": f"Bearer {self._key()}"})
+        last = None
+        for attempt in range(len(RETRY_BACKOFF) + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                    return resp.read()
+            except urllib.error.HTTPError as e:
+                if 500 <= e.code <= 599:
+                    last = ApiError(f"The accounting API returned {e.code}", e.code)
+                else:
+                    raise ApiError(HTTP_MESSAGES.get(e.code, f"The accounting API returned {e.code}"), e.code)
+            except urllib.error.URLError as e:
+                reason = e.reason
+                if isinstance(reason, ssl.SSLError):
+                    # never retried and never bypassed: the certificate must be fixed, not skipped
+                    raise ApiError(f"TLS verification failed for {self.base}: {reason}")
+                if isinstance(reason, socket.gaierror):
+                    raise ApiError(f"Cannot resolve the host in {self.base} (check /etc/hosts): {reason}")
+                last = ApiError(f"Cannot connect to {self.base}: {reason}")
+            except (TimeoutError, socket.timeout):
+                last = ApiError("The accounting API timed out")
+            if attempt < len(RETRY_BACKOFF):
+                self.sleep(RETRY_BACKOFF[attempt])
+        raise last
+
+    def get_json(self, path):
+        try:
+            return json.loads(self.request(path))
+        except ValueError as e:
+            raise ApiError(f"The accounting API sent something that is not JSON: {e}")
+
+    def status(self):
+        return self.get_json("/api/v1/status")
+
+    def manifest(self):
+        """Every document's metadata, paged. Document ids are not assumed to be consecutive."""
+        cursor = 0
+        while True:
+            page = self.get_json(f"/api/v1/invoices?after_id={cursor}&limit={PAGE}")
+            yield from page.get("items", [])
+            if not page.get("has_more"):
+                return
+            nxt = page.get("next_after_id", 0)
+            if nxt <= cursor:
+                raise ApiError("The accounting API sent an invalid pagination cursor")
+            cursor = nxt
+
+    def text(self, doc_id):
+        return self.get_json(f"/api/v1/invoices/{int(doc_id)}/text").get("text") or ""
+
+    def pdf(self, doc_id, expected_sha256):
+        data = self.request(f"/api/v1/invoices/{int(doc_id)}/pdf")
+        if hashlib.sha256(data).hexdigest() != expected_sha256:
+            raise ApiError("PDF checksum mismatch, not imported", 409)
+        if not data.startswith(b"%PDF"):
+            raise ApiError("The document is not a PDF, not imported")
+        return data
+
+
+# ---------------------------------------------------------------- local mirror
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS ext_invoices (
+    source TEXT NOT NULL DEFAULT 'belb',
+    ext_id INTEGER NOT NULL,
+    sha256 TEXT,
+    filename TEXT,
+    supplier TEXT,
+    document_type TEXT,
+    invoice_number TEXT,
+    invoice_date TEXT,
+    due_date TEXT,
+    amount_ore INTEGER,
+    currency TEXT,
+    approved INTEGER NOT NULL DEFAULT 0,
+    indexed_at TEXT,
+    parsed_at TEXT,
+    text TEXT,
+    text_fetched_at INTEGER,
+    text_sha256 TEXT,
+    status TEXT NOT NULL DEFAULT 'new',
+    error TEXT,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_retry_at INTEGER NOT NULL DEFAULT 0,
+    first_seen INTEGER NOT NULL,
+    last_seen INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (source, ext_id)
+);
+CREATE INDEX IF NOT EXISTS ext_invoices_sha ON ext_invoices (sha256);
+CREATE TABLE IF NOT EXISTS ext_sync_state (key TEXT PRIMARY KEY, value TEXT);
+"""
+
+META_FIELDS = ("sha256", "filename", "supplier", "document_type", "invoice_number", "invoice_date",
+               "due_date", "amount_ore", "currency", "approved", "indexed_at", "parsed_at")
+
+
+def open_db(path):
+    db = sqlite3.connect(path, timeout=30)
+    db.row_factory = sqlite3.Row
+    db.executescript(SCHEMA)
+    return db
+
+
+def _meta(item):
+    out = {k: item.get(k) for k in META_FIELDS}
+    out["approved"] = 1 if item.get("approved") else 0
+    if out["amount_ore"] is not None:
+        out["amount_ore"] = int(out["amount_ore"])  # integer öre, never floats
+    return out
+
+
+def set_state(db, **kv):
+    for k, v in kv.items():
+        db.execute("INSERT INTO ext_sync_state (key, value) VALUES (?, ?) "
+                   "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (k, json.dumps(v)))
+
+
+def get_state(db):
+    return {r["key"]: json.loads(r["value"]) for r in db.execute("SELECT key, value FROM ext_sync_state")}
+
+
+def sync_once(db, client, now=None, text_budget=TEXT_BUDGET):
+    """One full pass: manifest scan, upsert metadata, fetch missing/changed text. Idempotent.
+
+    Returns a summary dict. If the API cannot be used at all nothing is changed except the recorded
+    error. A single failing document is recorded on that document and retried later; it never stops
+    the pass. Documents missing from a manifest are never deleted."""
+    now = int(now if now is not None else time.time())
+    summary = {"seen": 0, "new": 0, "changed": 0, "text_ok": 0, "text_failed": 0, "error": None}
+    try:
+        api = client.status()
+        items = list(client.manifest())
+    except ApiError as e:
+        summary["error"] = str(e)
+        set_state(db, last_error=str(e), last_attempt=now)
+        db.commit()
+        return summary
+
+    for item in items:
+        if "id" not in item:
+            continue
+        summary["seen"] += 1
+        ext_id = int(item["id"])
+        meta = _meta(item)
+        row = db.execute("SELECT * FROM ext_invoices WHERE source = 'belb' AND ext_id = ?", (ext_id,)).fetchone()
+        if row is None:
+            cols = ", ".join(META_FIELDS)
+            marks = ", ".join("?" for _ in META_FIELDS)
+            db.execute(
+                f"INSERT INTO ext_invoices (source, ext_id, {cols}, first_seen, last_seen, updated_at) "
+                f"VALUES ('belb', ?, {marks}, ?, ?, ?)",
+                (ext_id, *[meta[k] for k in META_FIELDS], now, now, now))
+            summary["new"] += 1
+            continue
+        changed = any(row[k] != meta[k] for k in META_FIELDS)
+        sets = ", ".join(f"{k} = ?" for k in META_FIELDS)
+        # a new checksum or newer parse means the text may have changed too: fetch it again
+        refetch = row["sha256"] != meta["sha256"] or row["parsed_at"] != meta["parsed_at"]
+        db.execute(
+            f"UPDATE ext_invoices SET {sets}, last_seen = ?" + (", updated_at = ?" if changed else "") +
+            (", status = 'new', attempts = 0, next_retry_at = 0" if refetch else "") +
+            " WHERE source = 'belb' AND ext_id = ?",
+            (*[meta[k] for k in META_FIELDS], now, *((now,) if changed else ()), ext_id))
+        if changed:
+            summary["changed"] += 1
+    db.commit()
+
+    due = db.execute(
+        "SELECT ext_id, sha256 FROM ext_invoices WHERE source = 'belb' AND next_retry_at <= ? AND "
+        "status != 'ready' ORDER BY ext_id LIMIT ?", (now, text_budget)).fetchall()
+    for row in due:
+        try:
+            text = client.text(row["ext_id"])
+        except ApiError as e:
+            attempts = db.execute("SELECT attempts FROM ext_invoices WHERE source='belb' AND ext_id=?",
+                                  (row["ext_id"],)).fetchone()["attempts"] + 1
+            wait = min(60 * 2 ** attempts, 6 * 3600)
+            db.execute("UPDATE ext_invoices SET status='error', error=?, attempts=?, next_retry_at=? "
+                       "WHERE source='belb' AND ext_id=?", (str(e)[:300], attempts, now + wait, row["ext_id"]))
+            summary["text_failed"] += 1
+            if e.code in (401, 403):  # a configuration problem: stop hammering the API this cycle
+                summary["error"] = str(e)
+                break
+            continue
+        db.execute("UPDATE ext_invoices SET text=?, text_fetched_at=?, text_sha256=?, status='ready', error=NULL, "
+                   "attempts=0, next_retry_at=0 WHERE source='belb' AND ext_id=?",
+                   (text, now, row["sha256"], row["ext_id"]))
+        summary["text_ok"] += 1
+    set_state(db, last_attempt=now, api_version=api.get("api_version"), api_documents=api.get("documents"),
+              last_error=summary["error"], **({"last_success": now} if not summary["error"] else {}))
+    db.commit()
+    log(f"sync: seen {summary['seen']}, new {summary['new']}, changed {summary['changed']}, "
+        f"text ok {summary['text_ok']}, failed {summary['text_failed']}")
+    return summary
+
+
+def status(db):
+    counts = {r["status"]: r["n"] for r in db.execute("SELECT status, COUNT(*) AS n FROM ext_invoices GROUP BY status")}
+    return {"documents": sum(counts.values()), "byStatus": counts, **get_state(db)}
+
+
+# ---------------------------------------------------------------- background loop
+
+wake = threading.Event()  # set to sync right now
+
+
+def run_forever(db_path, client=None, interval=None):
+    client = client or Client()
+    interval = interval or int(os.environ.get("SPARKLOG_INVOICE_INTERVAL", "300"))
+    while True:
+        try:
+            db = open_db(db_path)
+            try:
+                sync_once(db, client)
+            finally:
+                db.close()
+        except Exception as e:  # keep the thread alive whatever happens
+            log(f"sync failed: {type(e).__name__}: {e}")
+        wake.wait(interval)
+        wake.clear()
+
+
+def start_background(db_path):
+    t = threading.Thread(target=run_forever, args=(db_path,), daemon=True, name="invoice-sync")
+    t.start()
+    return t
+
+
+def enabled():
+    return bool(os.environ.get("SPARKLOG_INVOICE_API")) or os.path.exists(
+        os.environ.get("SPARKLOG_INVOICE_KEY_FILE") or DEFAULT_KEY_FILE)
+
+
+# ---------------------------------------------------------------- command line
+
+def _db_path():
+    main_db = os.environ.get("SPARKLOG_DB", "sparklog.db")
+    return os.environ.get("SPARKLOG_INVOICES_DB") or os.path.join(os.path.dirname(os.path.abspath(main_db)), "invoices.db")
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "check"
+    client = Client()
+    if cmd == "check":
+        try:
+            st = client.status()
+            print(f"Connected to {client.base}: {st}")
+            kinds = {}
+            for item in client.manifest():
+                key = (item.get("supplier") or "(unknown)", item.get("document_type") or "(none)")
+                kinds[key] = kinds.get(key, 0) + 1
+        except ApiError as e:
+            print(f"FAILED: {e}")
+            return 1
+        print("\nDocuments by supplier and type:")
+        for (sup, typ), n in sorted(kinds.items(), key=lambda kv: -kv[1]):
+            print(f"  {n:4d}  {sup}  [{typ}]")
+        return 0
+    if cmd == "sync":
+        db = open_db(_db_path())
+        summary = sync_once(db, client)
+        print(json.dumps(summary, indent=2))
+        return 1 if summary["error"] else 0
+    if cmd == "sample":
+        out = argv[2] if len(argv) > 2 else "/tmp/invoice-samples.txt"
+        n = int(argv[3]) if len(argv) > 3 else 4
+        db = open_db(_db_path())
+        rows = db.execute(
+            "SELECT supplier, document_type, invoice_number, invoice_date, amount_ore, substr(text, 1, 6000) AS t "
+            "FROM ext_invoices WHERE text IS NOT NULL AND text != '' GROUP BY supplier "
+            "ORDER BY MAX(ext_id) DESC LIMIT ?", (n,)).fetchall()
+        with open(out, "w", encoding="utf-8") as f:
+            for r in rows:
+                f.write(f"=== {r['supplier']} | {r['document_type']} | {r['invoice_number']} | {r['invoice_date']} | "
+                        f"{r['amount_ore']}\n{r['t']}\n\n")
+        os.chmod(out, 0o600)
+        print(f"Wrote {len(rows)} sample(s) to {out}. They contain invoice text: look through them before sharing.")
+        return 0
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
