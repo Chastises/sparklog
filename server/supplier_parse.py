@@ -11,9 +11,9 @@ totals so any difference stays visible.
 import re
 from decimal import Decimal, ROUND_HALF_UP
 
-PARSE_VERSION = 3
+PARSE_VERSION = 4
 
-SUPPLIERS = ("Elektroskandia", "Malmbergs", "Ahlsell", "Hornbach")
+SUPPLIERS = ("Elektroskandia", "Malmbergs", "Ahlsell", "Hornbach", "KP Sverige", "Aprilice")
 # only these document types may produce material costs; "unknown" only when the text itself says invoice
 COST_TYPES = ("invoice", "credit", "unknown")
 
@@ -449,8 +449,124 @@ def parse_hornbach(text):
     return doc
 
 
+# ---------------------------------------------------------------- KP Sverige
+
+KP_LINE = re.compile(
+    r"^\s*(?P<art>\d{4,8})\s+(?P<desc>.+?)\s+(?P<qty>\d+(?:,\d+)?)\s+(?P<price>" + EU_AMOUNT + r")\s+(?P<amt>" + EU_AMOUNT + r")\s*$")
+CHARGE_WORDS = re.compile(r"^\s*(frakt|fraktkostnad|utökad kredittid|faktureringsavgift|fakturaavgift|aviavgift|emballage|expeditionsavgift)\b", re.I)
+
+
+def parse_kp(text):
+    doc = blank_doc()
+    doc["supplier"] = "KP Sverige"
+    lines = text.split("\n")
+    m = re.search(r"^\s*FAKTURA\s+(\d{6,})", text, re.M)
+    doc["invoice_number"] = m.group(1) if m else None
+    m = re.search(r"Fakturadatum\s+(\d{4}-\d\d-\d\d)", text)
+    doc["invoice_date"] = m.group(1) if m else None
+    order = new_order()  # KP prints no buyer reference or order number on the invoice
+    doc["orders"].append(order)
+    start = find_line(lines, r"^\s*Artikel\s+Antal\s+á-pris\s+Total")
+    if start is None:
+        doc["warnings"].append("no line table found")
+        return doc
+    prev = None
+    for raw in lines[start + 1:]:
+        if re.match(r"\s*Moms\s+\d", raw):
+            mm = re.search(r"av\s+(" + EU_AMOUNT + r")\s+(" + EU_AMOUNT + r")\s*$", raw)
+            if mm:
+                doc["net_ore"], doc["vat_ore"] = ore(num_eu(mm.group(1))), ore(num_eu(mm.group(2)))
+            break
+        if not raw.strip():
+            continue
+        mm = KP_LINE.match(raw)
+        if mm:
+            kind = "charge" if CHARGE_WORDS.match(mm.group("desc")) else "item"
+            prev = make_line(order, article=mm.group("art"), description=mm.group("desc").strip(),
+                             qty=fmt(num_eu(mm.group("qty"))), unit_price=fmt(num_eu(mm.group("price"))),
+                             net_ore=ore(num_eu(mm.group("amt"))), raw=raw.strip(), kind=kind)
+        elif prev is not None and raw.startswith(" ") and not re.search(EU_AMOUNT + r"\s*$", raw):
+            prev["description"] += " " + raw.strip()
+            if prev["kind"] == "item" and CHARGE_WORDS.match(prev["description"]):
+                prev["kind"] = "charge"
+        else:
+            order["warnings"].append("unreadable line: " + raw.strip()[:140])
+    return doc
+
+
+# ---------------------------------------------------------------- Aprilice
+
+AP_NUM = r"-?\d{1,3}(?:,\d{3})*\.\d{2}|-?\d+\.\d{2}"
+AP_LINE = re.compile(
+    r"^\s*(?P<art>\S.*?)\s{2,}(?P<desc>\S.*?)\s+(?P<qty>\d[\d,]*\.\d{2})\s+(?P<unit>[A-ZÅÄÖ]{2,8})\s+(?P<price>" + AP_NUM +
+    r")\s+(?P<order>\d{5,})(?:\s+(?P<rab>-?[\d.,]+%))?\s+(?P<amt>" + AP_NUM + r")\s*$")
+AP_SERIAL = re.compile(r"^\s*[0-9A-Z]{6,}\s+\d+\.\d{2}\s*$|^\s*Parti-/serienr\.")
+
+
+def parse_aprilice(text):
+    doc = blank_doc()
+    doc["supplier"] = "Aprilice"
+    lines = text.split("\n")
+    m = re.search(r"Fakturanr:\s*(\d+)", text)
+    doc["invoice_number"] = m.group(1) if m else None
+    m = re.search(r"Fakturadatum:\s*(\d{4}-\d\d-\d\d)", text)
+    doc["invoice_date"] = m.group(1) if m else None
+    ext = None
+    m = re.search(r"Extern referens:\s*(.+)", text)
+    if m:
+        ext = segments(m.group(1))[0]
+    by_order = {}
+    in_table = False
+    prev = None
+    seen_header = False
+    for raw in lines:
+        if re.search(r"Art\.nr\s+Beskrivning\s+Antal\s+Enhet", raw):
+            in_table, seen_header, prev = True, True, None
+            continue
+        if re.match(r"\s*(Aprilice AB|Momsspec)", raw):
+            in_table, prev = False, None
+            continue
+        if not in_table or not raw.strip():
+            continue
+        if AP_SERIAL.match(raw):
+            prev = None
+            continue
+        mm = AP_LINE.match(raw)
+        if mm:
+            no = mm.group("order")
+            order = by_order.get(no)
+            if order is None:
+                order = new_order(no)
+                add_ref(order, "Extern referens", ext)
+                by_order[no] = order
+                doc["orders"].append(order)
+            kind = "charge" if re.match(r"\s*(FRAKT|FREIGHT)\b", mm.group("art"), re.I) else "item"
+            prev = make_line(order, article=mm.group("art").strip(), description=mm.group("desc").strip(),
+                             qty=fmt(num_dot(mm.group("qty"))), unit=mm.group("unit"),
+                             unit_price=fmt(num_dot(mm.group("price"))), net_ore=ore(num_dot(mm.group("amt"))),
+                             discount=(fmt(abs(num_dot(mm.group("rab")))) if mm.group("rab") else None),
+                             raw=raw.strip(), kind=kind)
+        elif prev is not None and raw.startswith(" ") and not re.search(r"\d\.\d{2}\s*$", raw):
+            prev["description"] += " " + raw.strip()
+        else:
+            if not by_order:
+                by_order[None] = new_order()
+                doc["orders"].append(by_order[None])
+            next(iter(by_order.values()))["warnings"].append("unreadable line: " + raw.strip()[:140])
+    if not seen_header:
+        doc["warnings"].append("no line table found")
+    m = re.search(r"Belopp exkl\. moms\s+(" + AP_NUM + r")", text)
+    if m:
+        doc["net_ore"] = ore(num_dot(m.group(1)))
+    m = re.search(r"Total moms\s+(" + AP_NUM + r")", text)
+    if m:
+        doc["vat_ore"] = ore(num_dot(m.group(1)))
+    return doc
+
+
 PARSERS = {"Elektroskandia": parse_elektroskandia, "Malmbergs": parse_malmbergs,
-           "Ahlsell": parse_ahlsell, "Hornbach": parse_hornbach}
+           "Ahlsell": parse_ahlsell, "Hornbach": parse_hornbach,
+           "KP Sverige": parse_kp, "Aprilice": parse_aprilice}
 
 # how an invoice from each supplier announces itself, used when the accounting system could not name the supplier
 SIGNATURES = (
@@ -458,12 +574,16 @@ SIGNATURES = (
     ("Malmbergs", r"Malmbergs Elektriska"),
     ("Ahlsell", r"Ahlsell Sverige"),
     ("Hornbach", r"HORNBACH"),
+    ("KP Sverige", r"KP Sverige AB"),
+    ("Aprilice", r"Aprilice AB"),
 )
 INVOICE_MARKERS = {
     "Elektroskandia": r"SAMMANDRAGS-FAKTURA",
     "Malmbergs": r"Faktura nr\s+\d",
     "Ahlsell": r"^\s*(?:KREDIT)?FAKTURA\b",
     "Hornbach": r"Faktura Nr\.",
+    "KP Sverige": r"^\s*FAKTURA\s+\d{6,}",
+    "Aprilice": r"^\s*FAKTURA\s*$",
 }
 
 

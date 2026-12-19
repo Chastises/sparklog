@@ -312,3 +312,77 @@ def test_layouts_from_real_gaps():
 
 
 test_layouts_from_real_gaps()
+
+KP_DOC = """                             FAKTURA                1000000001
+ Er kontakt      Test Person               Kundnummer                 10001
+ Fakturadatum             2026-01-02
+ Artikel                                      Antal           á-pris                            Total
+
+ 100001         Testväxelriktare X                1          10 000,00                             10 000,00
+ 100002         Testbatteri modul             2           5 000,00                             10 000,00
+               Slav
+ 100003        Utökad kredittid 20 dagar - 1% av                1              200,00                                  200,00
+                  ordervärdet
+ 100004         Fraktkostnad                                 1           1 000,00                              1 000,00
+
+
+ Moms                                               25 % av          21 200,00                             5 300,00
+ Momspliktigt belopp            Moms             Att betala
+KP Sverige AB                                                                                                       Org.nr: 559191-0004
+"""
+
+AP_DOC = """                                       Sida: 1 av 2
+FAKTURA
+Fakturanr:                       700001
+Fakturadatum:                  2025-01-02
+Beskrivning:             test@example.se
+Extern referens:          Test Person                  246 51 Testort
+Art.nr                          Beskrivning         Antal Enhet              á-pris    Ordernr  Rabatt%           Totalt
+
+TEST-PANEL-1        Testpanel Bi-          10.00 STYCK          500.00 200000001                  5,000.00
+                                          facial
+Test Smart Meter X              Test Smart         1.00 STYCK         1,000.00 200000001                   1,000.00
+                              Meter X
+
+                                                           Parti-/serienr.                            Förfallodatum         Antal
+
+                                         0ABCD12EF34GH56I                                               1.00
+
+Aprilice AB                                  Organisationsnr: 556892-7080
+                                       Sida: 2 av 2
+FAKTURA
+Art.nr                          Beskrivning         Antal Enhet              á-pris    Ordernr  Rabatt%           Totalt
+Test-Cable-500m  Test cable         1.00 STYCK         2,000.00 200000001                   2,000.00
+FRAKT                             Frakt                  1.00 STYCK         3,000.00 200000001  100%               0.00
+                                    Momsspec                                        Momsbelopp
+                                  Moms 25.00 % av 8,000.00                                     2,000.00
+                                         Belopp exkl. moms                                             8,000.00
+                                                 Total moms                                                    2,000.00
+Aprilice AB                                  Organisationsnr: 556892-7080
+"""
+
+
+def test_kp_and_aprilice():
+    d = sp.parse_document(None, "invoice", KP_DOC)
+    assert d["supplier"] == "KP Sverige" and d["status"] == "ok", d["warnings"]
+    assert d["invoice_number"] == "1000000001" and d["net_ore"] == 2120000
+    ls = d["orders"][0]["lines"]
+    assert [l["kind"] for l in ls] == ["item", "item", "charge", "charge"]
+    assert ls[1]["description"] == "Testbatteri modul Slav" and ls[1]["qty"] == "2"
+
+    d = sp.parse_document(None, "invoice", AP_DOC)
+    assert d["supplier"] == "Aprilice" and d["status"] == "ok", d["warnings"]
+    assert d["invoice_number"] == "700001" and d["net_ore"] == 800000
+    o = d["orders"][0]
+    assert o["order_no"] == "200000001" and len(o["lines"]) == 4
+    assert o["lines"][0]["description"] == "Testpanel Bi- facial"
+    assert o["lines"][3]["kind"] == "charge" and o["lines"][3]["net_ore"] == 0
+    assert o["lines"][1]["article"] == "Test Smart Meter X"
+
+    # an order confirmation from the same suppliers is never a cost
+    assert sp.parse_document(None, "order", KP_DOC)["status"] == "skipped_type"
+    assert sp.parse_document(None, "unknown", "ORDERBEKRÄFTELSE\nKP Sverige AB")["status"] == "skipped_unknown"
+    print("ok test_kp_and_aprilice")
+
+
+test_kp_and_aprilice()
