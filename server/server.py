@@ -246,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
                 out = matching.list_invoices(
                     db, jobs, customers, state=qs.get("state", ["open"])[0], limit=num("limit", 30, 1, 100),
                     offset=num("offset", 0, 0, 100000), ext_id=int(one) if one.isdigit() else None,
-                    q=qs.get("q", [""])[0][:80])
+                    q=qs.get("q", [""])[0][:80], since=num("since", 0, 0, 2**62))
                 out["archiveDays"] = matching.archive_days(db)
                 return self._send(200, out)
             if path == "/invoices/job":

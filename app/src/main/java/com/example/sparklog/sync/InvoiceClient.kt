@@ -27,8 +27,12 @@ data class InvOrder(
 data class InvInvoice(
     val extId: Int, val supplier: String, val number: String, val date: String, val type: String, val parseStatus: String,
     val warnings: List<String>, val netOre: Long?, val linesNetOre: Long, val state: String, val orders: List<InvOrder>,
+    val isNew: Boolean = false,
 )
-data class InvList(val counts: Map<String, Int>, val total: Int, val items: List<InvInvoice>, val archiveDays: Int = 0)
+data class InvList(
+    val counts: Map<String, Int>, val total: Int, val items: List<InvInvoice>, val archiveDays: Int = 0,
+    val newOpen: Int = 0, val newMatched: Int = 0, val latestSeen: Long = 0,
+)
 data class InvJobLine(
     val extId: Int, val supplier: String, val invoiceNumber: String, val invoiceDate: String, val orderNo: String, val lineKey: String,
     val article: String, val eNumber: String, val description: String, val qty: String, val unit: String, val unitPrice: String,
@@ -76,7 +80,7 @@ object InvoiceClient {
             extId = v.getInt("extId"), supplier = s(v, "supplier"), number = s(v, "invoiceNumber"), date = s(v, "invoiceDate"),
             type = s(v, "type"), parseStatus = s(v, "parseStatus"),
             warnings = v.optJSONArray("warnings")?.let { w -> (0 until w.length()).map { w.getString(it) } }.orEmpty(),
-            netOre = if (v.isNull("netOre")) null else v.optLong("netOre"), linesNetOre = l(v, "linesNetOre"), state = s(v, "state"),
+            netOre = if (v.isNull("netOre")) null else v.optLong("netOre"), linesNetOre = l(v, "linesNetOre"), state = s(v, "state"), isNew = v.optBoolean("isNew"),
             orders = (0 until orders.length()).map { oi ->
                 val o = orders.getJSONObject(oi)
                 val lines = o.getJSONArray("lines")
@@ -108,13 +112,14 @@ object InvoiceClient {
     }
 
     /** state: open, matched, failed or all. Blocking. */
-    fun list(prefs: Prefs, state: String, limit: Int = 100, extId: Int? = null, query: String = ""): InvList {
-        val path = "/invoices/list?state=$state&limit=$limit" + (extId?.let { "&id=$it" } ?: "") +
+    fun list(prefs: Prefs, state: String, limit: Int = 100, extId: Int? = null, query: String = "", since: Long = 0): InvList {
+        val path = "/invoices/list?state=$state&limit=$limit&since=$since" + (extId?.let { "&id=$it" } ?: "") +
             (if (query.isNotBlank()) "&q=" + java.net.URLEncoder.encode(query.trim(), "UTF-8") else "")
         val o = JSONObject(exec(request(prefs, path).get().build()))
         val c = o.getJSONObject("counts")
         val items = o.getJSONArray("items")
-        return InvList(c.keys().asSequence().associateWith { c.optInt(it) }, o.optInt("total"), (0 until items.length()).map { invoice(items.getJSONObject(it)) }, o.optInt("archiveDays"))
+        return InvList(c.keys().asSequence().associateWith { c.optInt(it) }, o.optInt("total"), (0 until items.length()).map { invoice(items.getJSONObject(it)) }, o.optInt("archiveDays"),
+            o.optJSONObject("new")?.optInt("open") ?: 0, o.optJSONObject("new")?.optInt("matched") ?: 0, o.optLong("latestSeen"))
     }
 
     fun jobCosts(prefs: Prefs, jobId: String): InvJobCosts {

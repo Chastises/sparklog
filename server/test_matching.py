@@ -168,6 +168,20 @@ def unit():
         matching.set_archive_days(db3, -1); raise AssertionError("expected an error")
     except matching.AssignError:
         pass
+
+    # ---- what arrived since the person last looked
+    db4 = bokforing.open_db(":memory:")
+    matching.open_db(db4)
+    build(db4)
+    for i, ts in ((1, 100), (2, 200), (3, 300)):
+        db4.execute("UPDATE ext_invoices SET first_seen = ? WHERE ext_id = ?", (ts, i))
+    r = matching.list_invoices(db4, JOBS, CUSTOMERS, state="all", since=150)
+    assert r["new"] == {"open": 2, "matched": 0} and r["latestSeen"] == 300
+    assert {v["extId"]: v["isNew"] for v in r["items"]} == {1: False, 2: True, 3: True}
+    assert matching.list_invoices(db4, JOBS, CUSTOMERS, state="all", since=50)["new"] == {"open": 2, "matched": 1}
+    assert matching.list_invoices(db4, JOBS, CUSTOMERS, state="all", since=0)["new"] == {"open": 0, "matched": 0}  # no baseline
+    matching.assign(db4, JOBS, 3, order_idx=1, job_id="")  # archived ones are never "new work"
+    assert matching.list_invoices(db4, JOBS, CUSTOMERS, state="all", since=150)["new"] == {"open": 1, "matched": 0}
     print("ok unit tests")
 
 

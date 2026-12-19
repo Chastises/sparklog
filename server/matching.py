@@ -141,7 +141,7 @@ def invoice_view(db, inv, jobs, customers):
     jobs_by_id = {j["id"]: j for j in jobs}
     view = {
         "extId": ext_id, "supplier": inv["parse_supplier"] or inv["supplier"], "invoiceNumber": inv["invoice_number"],
-        "invoiceDate": inv["invoice_date"], "type": inv["document_type"], "parseStatus": inv["parse_status"],
+        "invoiceDate": inv["invoice_date"], "firstSeen": inv["first_seen"], "type": inv["document_type"], "parseStatus": inv["parse_status"],
         "warnings": json.loads(inv["parse_warnings"] or "[]"), "netOre": inv["net_ore"], "linesNetOre": inv["lines_net_ore"],
         "orders": [],
     }
@@ -188,16 +188,19 @@ def invoice_view(db, inv, jobs, customers):
     return view
 
 
-def list_invoices(db, jobs, customers, state="open", limit=30, offset=0, ext_id=None, q=None):
+def list_invoices(db, jobs, customers, state="open", limit=30, offset=0, ext_id=None, q=None, since=0):
     """state: 'open' (needs a decision), 'archive' (handled: matched or not for any job), 'matched', 'ignored' (decided: no
     job), 'failed' (could not be read properly) or 'all'. q: only invoices whose supplier, number, order, reference or
-    lines contain this text."""
+    lines contain this text. since: the person's last-seen marker (a firstSeen value); invoices that arrived after it are
+    flagged isNew and counted in 'new'. 0 = no baseline yet, nothing is new."""
     where, args = ["document_type IN ('invoice','credit','unknown')", "parse_status IN ('ok','mismatch','no_totals','no_lines')"], []
     if ext_id is not None:
         where, args = ["ext_id = ?"], [ext_id]
     rows = db.execute(f"SELECT * FROM ext_invoices WHERE source='belb' AND {' AND '.join(where)} "
                       "ORDER BY COALESCE(invoice_date, '') DESC, ext_id DESC", args).fetchall()
     counts = {"matched": 0, "partial": 0, "suggested": 0, "unmatched": 0, "ignored": 0, "failed": 0}
+    new = {"open": 0, "matched": 0}
+    latest = max([r["first_seen"] or 0 for r in rows] or [0])
     views = []
     for r in rows:
         if r["parse_status"] != "ok":
@@ -208,6 +211,9 @@ def list_invoices(db, jobs, customers, state="open", limit=30, offset=0, ext_id=
         states = {o["state"] for o in v["orders"]}
         worst = next(s for s in ("unmatched", "suggested", "partial", "matched", "ignored") if s in states)
         v["state"] = worst
+        v["isNew"] = bool(since) and (v["firstSeen"] or 0) > since
+        if v["isNew"] and worst != "ignored":
+            new["matched" if worst == "matched" else "open"] += 1
         counts[worst] += 1
         views.append(v)
     if ext_id is None:
@@ -225,7 +231,7 @@ def list_invoices(db, jobs, customers, state="open", limit=30, offset=0, ext_id=
                 [v["supplier"] or "", v["invoiceNumber"] or "", v["invoiceDate"] or ""] +
                 [f"{o['orderNo'] or ''} " + " ".join(r["value"] for r in o["refs"]) + " " +
                  " ".join(f"{l['description'] or ''} {l['article'] or ''}" for l in o["lines"]) for o in v["orders"]]))]
-    return {"counts": counts, "total": len(views), "items": views[offset:offset + limit]}
+    return {"counts": counts, "new": new, "latestSeen": latest, "total": len(views), "items": views[offset:offset + limit]}
 
 
 def job_costs(db, job_id, jobs, customers):

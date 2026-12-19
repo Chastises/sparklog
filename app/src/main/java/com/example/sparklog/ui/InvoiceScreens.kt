@@ -107,7 +107,11 @@ private fun invoiceTitle(i: InvInvoice) = listOf(i.supplier, i.number).filter { 
 @Composable
 fun InvoicesScreen(vm: MainVm) {
     val scope = rememberCoroutineScope()
-    var mode by remember { mutableStateOf("open") } // open, archive, failed
+    var mode by remember { mutableStateOf("open") } // open (to do), matched, ignored (archived), failed
+    val seenAt = remember { vm.prefs.invoicesSeen } // what counted as new when this screen opened
+    val latest = remember { LongArray(1) }
+    var newOpen by remember { mutableIntStateOf(0) }
+    var newMatched by remember { mutableIntStateOf(0) }
     var query by remember { mutableStateOf("") }
     var limit by remember { mutableIntStateOf(100) }
     var reload by remember { mutableIntStateOf(0) }
@@ -121,17 +125,25 @@ fun InvoicesScreen(vm: MainVm) {
     var menu by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
 
+    androidx.compose.runtime.DisposableEffect(Unit) {
+        onDispose { if (latest[0] > 0) vm.prefs.invoicesSeen = latest[0] } // everything shown so far has been seen
+    }
+
     LaunchedEffect(mode, limit, reload, query) {
         if (vm.prefs.serverUrl.isBlank() || vm.prefs.token.isBlank()) {
             error = "Set up the server in Admin first."
             return@LaunchedEffect
         }
-        if (mode == "archive" && query.isNotBlank()) kotlinx.coroutines.delay(300) // wait for typing to pause
+        val searching = mode == "matched" || mode == "ignored"
+        if (searching && query.isNotBlank()) kotlinx.coroutines.delay(300) // wait for typing to pause
         loading = true
         try {
-            val r = withContext(Dispatchers.IO) { InvoiceClient.list(vm.prefs, mode, limit, query = if (mode == "archive") query else "") }
+            val r = withContext(Dispatchers.IO) { InvoiceClient.list(vm.prefs, mode, limit, query = if (searching) query else "", since = seenAt) }
             data = r
             counts = r.counts
+            newOpen = r.newOpen
+            newMatched = r.newMatched
+            latest[0] = maxOf(latest[0], r.latestSeen)
             archiveDays = r.archiveDays
             error = null
         } catch (e: Exception) {
@@ -144,25 +156,18 @@ fun InvoicesScreen(vm: MainVm) {
         val needs = (counts["unmatched"] ?: 0) + (counts["suggested"] ?: 0) + (counts["partial"] ?: 0)
         val problems = counts["failed"] ?: 0
         Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (mode != "open") {
+            val sub = mode == "ignored" || mode == "failed"
+            if (sub) {
                 IconButton(onClick = { mode = "open"; query = "" }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             }
-            Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
-                Text(
-                    when (mode) { "archive" -> "Archive"; "failed" -> "Needs checking"; else -> "Supplier invoices" },
-                    style = MaterialTheme.typography.titleMedium,
-                )
-                if (mode == "open") {
-                    Text(
-                        if (data == null) "" else if (needs == 0) "Nothing waiting" else "$needs waiting for a job",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
+            Text(
+                when (mode) { "ignored" -> "Archived"; "failed" -> "Needs checking"; else -> "Supplier invoices" },
+                style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f).padding(vertical = 12.dp),
+            )
             Box {
                 IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("Archive") }, onClick = { menu = false; mode = "archive"; limit = 100 })
+                    DropdownMenuItem(text = { Text("Archived (not for any job)") }, onClick = { menu = false; mode = "ignored"; limit = 100 })
                     if (problems > 0) DropdownMenuItem(text = { Text("Needs checking ($problems)") }, onClick = { menu = false; mode = "failed" })
                     DropdownMenuItem(text = { Text("Fetch new invoices") }, onClick = {
                         menu = false
@@ -176,7 +181,21 @@ fun InvoicesScreen(vm: MainVm) {
                 }
             }
         }
-        if (mode == "archive") {
+        if (mode == "open" || mode == "matched") {
+            val tabs = listOf(
+                "open" to ("To do" + if (needs > 0) " ($needs)" else ""),
+                "matched" to ("Matched" + if (newMatched > 0) " \u00b7 $newMatched new" else ""),
+            )
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
+                tabs.forEachIndexed { k, (id, label) ->
+                    SegmentedButton(
+                        selected = mode == id, onClick = { mode = id; limit = 100; query = "" },
+                        shape = SegmentedButtonDefaults.itemShape(k, tabs.size), icon = {},
+                    ) { Text(label, maxLines = 1) }
+                }
+            }
+        }
+        if (mode == "matched" || mode == "ignored") {
             OutlinedTextField(
                 value = query, onValueChange = { query = it }, singleLine = true,
                 placeholder = { Text("Search supplier, number, reference or product") },
@@ -208,7 +227,8 @@ fun InvoicesScreen(vm: MainVm) {
                     Text(
                         when (mode) {
                             "open" -> "All caught up. New invoices show up here when they need a job."
-                            "archive" -> if (query.isBlank()) "Nothing in the archive yet." else "No invoice matches that."
+                            "matched" -> if (query.isBlank()) "No matched invoices yet. They show up here when an order carries a job number, or when you give one a job." else "No invoice matches that."
+                            "ignored" -> if (query.isBlank()) "Nothing archived." else "No invoice matches that."
                             else -> "Everything was read completely."
                         },
                         Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -289,6 +309,8 @@ private fun InvoiceCard(inv: InvInvoice, onClick: () -> Unit, onArchive: (() -> 
         Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = if (onArchive != null) 4.dp else 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(invoiceTitle(inv), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                if (inv.isNew) Text("NEW", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.labelMedium, modifier = Modifier.padding(end = 8.dp))
                 Text(kr(inv.linesNetOre) + " kr", style = MaterialTheme.typography.titleSmall)
             }
             Text(

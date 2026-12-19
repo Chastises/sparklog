@@ -225,6 +225,7 @@ fun JobsHub(vm: MainVm, section: Int, onSection: (Int) -> Unit, onOpenJob: (Stri
 
 // ---------------------------------------------------------------- home
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
     vm: MainVm,
@@ -256,6 +257,15 @@ fun HomeScreen(
     val overdue = open.filter { it.finishDate()?.isBefore(today) == true }
     val upcoming = open.sortedWith(compareBy({ if (it.finishBy.isBlank()) 1 else 0 }, { it.finishBy }, { it.dueAt })).take(3)
     val needJob = allMaterials.count { it.source == "invoice" && it.jobId.isBlank() }
+    var invoiceNews by remember { mutableStateOf<com.example.sparklog.sync.InvList?>(null) }
+    LaunchedEffect(Unit) {
+        if (vm.prefs.serverUrl.isBlank() || vm.prefs.token.isBlank()) return@LaunchedEffect
+        invoiceNews = try {
+            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                com.example.sparklog.sync.InvoiceClient.list(vm.prefs, "open", 1, since = vm.prefs.invoicesSeen)
+            }
+        } catch (e: Exception) { null } // no server, old server or offline: simply no card
+    }
 
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -300,6 +310,29 @@ fun HomeScreen(
                     }
                 }
                 OutlinedButton(onClick = { onGoTab(3) }, modifier = Modifier.padding(top = 8.dp)) { Text("Open to-do list") }
+            }
+        }
+
+        invoiceNews?.let { inv ->
+            val waiting = (inv.counts["unmatched"] ?: 0) + (inv.counts["suggested"] ?: 0) + (inv.counts["partial"] ?: 0)
+            if (waiting > 0 || inv.newMatched > 0) {
+                Card(onClick = { onOpenJobs(4) }, modifier = Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(16.dp)) {
+                        Text("Supplier invoices", style = MaterialTheme.typography.titleMedium)
+                        if (inv.newMatched > 0) {
+                            Text(
+                                if (inv.newMatched == 1) "1 new invoice matched to a job" else "${inv.newMatched} new invoices matched to jobs",
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        if (waiting > 0) {
+                            Text(
+                                if (waiting == 1) "1 waiting for a job" else "$waiting waiting for a job",
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
             }
         }
 

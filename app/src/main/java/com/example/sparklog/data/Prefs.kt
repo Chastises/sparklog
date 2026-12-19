@@ -74,6 +74,11 @@ class Prefs(context: Context) {
         get() = sp.getString("homeNote", "") ?: ""
         set(v) = sp.edit().putString("homeNote", v).apply()
 
+    /** Newest supplier invoice (server first-seen marker) the person had on screen; later ones are shown as new. 0 = no baseline yet. */
+    var invoicesSeen: Long
+        get() = sp.getLong("invoicesSeen", 0L)
+        set(v) = sp.edit().putLong("invoicesSeen", v).apply()
+
     var activeTripId: String?
         get() = sp.getString("activeTripId", null)
         set(v) = sp.edit().putString("activeTripId", v).apply()
