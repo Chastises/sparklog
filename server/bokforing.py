@@ -1,4 +1,4 @@
-"""Read-only link to the BELB accounting system's Invoice API.
+"""Read-only link to the accounting system's Invoice API.
 
 The accounting system owns the supplier invoices (it fetches them from email, stores the PDFs,
 extracts text and metadata). SparkLog only *reads* them through the API and keeps its own mirror
@@ -14,6 +14,7 @@ Settings (environment):
 Run by hand (see `sparklog-invoices`):
   python3 bokforing.py check              test the connection, count documents by supplier and type
   python3 bokforing.py sync               run one sync into the local mirror
+  python3 bokforing.py parse-report [N]   how well the parsers read the mirrored invoices (counts, no text)
   python3 bokforing.py sample FILE [N]    write the text of one invoice per supplier (max N) to FILE
 
 TLS verification is always on. Invoice text is never written to the log.
@@ -29,6 +30,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
+
+import supplier_parse
 
 DEFAULT_BASE = "https://invoice-api.lan"
 DEFAULT_KEY_FILE = "/etc/sparklog/secrets/invoice_api_key"
@@ -167,6 +170,33 @@ CREATE TABLE IF NOT EXISTS ext_invoices (
     PRIMARY KEY (source, ext_id)
 );
 CREATE INDEX IF NOT EXISTS ext_invoices_sha ON ext_invoices (sha256);
+CREATE TABLE IF NOT EXISTS ext_orders (
+    source TEXT NOT NULL DEFAULT 'belb',
+    ext_id INTEGER NOT NULL,
+    idx INTEGER NOT NULL,
+    order_no TEXT,
+    refs TEXT,
+    job_candidates TEXT,
+    order_net_ore INTEGER,
+    extra_ore INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (source, ext_id, idx)
+);
+CREATE TABLE IF NOT EXISTS ext_lines (
+    source TEXT NOT NULL DEFAULT 'belb',
+    ext_id INTEGER NOT NULL,
+    order_idx INTEGER NOT NULL,
+    line_no INTEGER NOT NULL,
+    article TEXT,
+    e_number TEXT,
+    description TEXT,
+    qty TEXT,
+    unit TEXT,
+    unit_price TEXT,
+    discount TEXT,
+    net_ore INTEGER NOT NULL,
+    raw TEXT,
+    PRIMARY KEY (source, ext_id, order_idx, line_no)
+);
 CREATE TABLE IF NOT EXISTS ext_sync_state (key TEXT PRIMARY KEY, value TEXT);
 """
 
@@ -174,11 +204,83 @@ META_FIELDS = ("sha256", "filename", "supplier", "document_type", "invoice_numbe
                "due_date", "amount_ore", "currency", "approved", "indexed_at", "parsed_at")
 
 
+PARSE_COLUMNS = (("parse_status", "TEXT"), ("parse_version", "INTEGER"), ("parse_supplier", "TEXT"),
+                 ("parse_warnings", "TEXT"), ("parsed_at_ts", "INTEGER"), ("net_ore", "INTEGER"),
+                 ("vat_ore", "INTEGER"), ("lines_net_ore", "INTEGER"))
+
+
 def open_db(path):
     db = sqlite3.connect(path, timeout=30)
     db.row_factory = sqlite3.Row
     db.executescript(SCHEMA)
+    have = {r["name"] for r in db.execute("PRAGMA table_info(ext_invoices)")}
+    for col, typ in PARSE_COLUMNS:  # added after the first release
+        if col not in have:
+            db.execute(f"ALTER TABLE ext_invoices ADD COLUMN {col} {typ}")
     return db
+
+
+def parse_pending(db, now=None, force=False):
+    """Read the lines and references out of every document whose text is new, changed, or was read by an
+    older parser. Replaces that document's orders and lines in one transaction. Returns how many were parsed."""
+    now = int(now if now is not None else time.time())
+    where = "text_fetched_at IS NOT NULL AND text IS NOT NULL" + ("" if force else
+            " AND (parsed_at_ts IS NULL OR parse_version IS NOT ? OR text_fetched_at > parsed_at_ts)")
+    rows = db.execute(f"SELECT ext_id, supplier, document_type, text FROM ext_invoices WHERE {where}",
+                      () if force else (supplier_parse.PARSE_VERSION,)).fetchall()
+    for r in rows:
+        doc = supplier_parse.parse_document(r["supplier"], r["document_type"], r["text"])
+        db.execute("DELETE FROM ext_orders WHERE source='belb' AND ext_id=?", (r["ext_id"],))
+        db.execute("DELETE FROM ext_lines WHERE source='belb' AND ext_id=?", (r["ext_id"],))
+        for oi, o in enumerate(doc["orders"], 1):
+            db.execute("INSERT INTO ext_orders (ext_id, idx, order_no, refs, job_candidates, order_net_ore, extra_ore) "
+                       "VALUES (?,?,?,?,?,?,?)",
+                       (r["ext_id"], oi, o["order_no"], json.dumps(o["refs"], ensure_ascii=False),
+                        json.dumps(o.get("job_candidates", [])), o["order_net_ore"], o["extra_ore"]))
+            for l in o["lines"]:
+                db.execute("INSERT INTO ext_lines (ext_id, order_idx, line_no, article, e_number, description, qty, unit, "
+                           "unit_price, discount, net_ore, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (r["ext_id"], oi, l["line_no"], l["article"], l["e_number"], l["description"], l["qty"],
+                            l["unit"], l["unit_price"], l["discount"], l["net_ore"], l["raw"]))
+        db.execute("UPDATE ext_invoices SET parse_status=?, parse_version=?, parse_supplier=?, parse_warnings=?, "
+                   "parsed_at_ts=?, net_ore=?, vat_ore=?, lines_net_ore=? WHERE source='belb' AND ext_id=?",
+                   (doc["status"], supplier_parse.PARSE_VERSION, doc["supplier"], json.dumps(doc["warnings"][:20]), now,
+                    doc["net_ore"], doc["vat_ore"], doc["lines_net_ore"], r["ext_id"]))
+    db.commit()
+    return len(rows)
+
+
+def parse_report(db, failures=0):
+    """Counts only (no invoice text): how well the parsers read the mirrored documents."""
+    out = []
+    rows = db.execute("SELECT COALESCE(parse_supplier, supplier, '(unknown)') AS sup, parse_status AS st, COUNT(*) AS n "
+                      "FROM ext_invoices WHERE text IS NOT NULL GROUP BY 1, 2 ORDER BY 1, 2").fetchall()
+    cur = None
+    for r in rows:
+        if r["sup"] != cur:
+            cur = r["sup"]
+            out.append(f"\n{cur}")
+        out.append(f"  {r['n']:4d}  {r['st']}")
+    refs = {"exact job number": 0, "job number inside text": 0, "text only": 0, "no reference": 0}
+    for o in db.execute("SELECT refs, job_candidates FROM ext_orders").fetchall():
+        cands = json.loads(o["job_candidates"] or "[]")
+        if any(c["kind"] == "exact" for c in cands):
+            refs["exact job number"] += 1
+        elif cands:
+            refs["job number inside text"] += 1
+        elif json.loads(o["refs"] or "[]"):
+            refs["text only"] += 1
+        else:
+            refs["no reference"] += 1
+    out.append("\nOrders by what the buyer reference contains:")
+    out += [f"  {n:4d}  {k}" for k, n in refs.items()]
+    if failures:
+        out.append("\nProblem documents (id, supplier, status, warnings):")
+        for r in db.execute("SELECT ext_id, COALESCE(parse_supplier, supplier) AS sup, parse_status AS st, parse_warnings AS w "
+                            "FROM ext_invoices WHERE parse_status IN ('mismatch','no_lines','no_totals','error') "
+                            "ORDER BY ext_id DESC LIMIT ?", (failures,)):
+            out.append(f"  #{r['ext_id']}  {r['sup']}  {r['st']}  {r['w']}")
+    return "\n".join(out)
 
 
 def _meta(item):
@@ -266,6 +368,7 @@ def sync_once(db, client, now=None, text_budget=TEXT_BUDGET):
                    "attempts=0, next_retry_at=0 WHERE source='belb' AND ext_id=?",
                    (text, now, row["sha256"], row["ext_id"]))
         summary["text_ok"] += 1
+    parse_pending(db, now)
     set_state(db, last_attempt=now, api_version=api.get("api_version"), api_documents=api.get("documents"),
               last_error=summary["error"], **({"last_success": now} if not summary["error"] else {}))
     db.commit()
@@ -341,6 +444,12 @@ def main(argv):
         summary = sync_once(db, client)
         print(json.dumps(summary, indent=2))
         return 1 if summary["error"] else 0
+    if cmd == "parse-report":
+        db = open_db(_db_path())
+        n = parse_pending(db, force=True)
+        print(f"Read {n} documents with the current parsers.")
+        print(parse_report(db, int(argv[2]) if len(argv) > 2 else 15))
+        return 0
     if cmd == "sample":
         out = argv[2] if len(argv) > 2 else "/tmp/invoice-samples.txt"
         n = int(argv[3]) if len(argv) > 3 else 4

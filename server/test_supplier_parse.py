@@ -1,0 +1,210 @@
+"""Tests for the supplier invoice parsers. The fixtures are invented but follow the layouts of real
+invoices from each supplier (no real customer data is kept in the repository)."""
+import os
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import bokforing
+import supplier_parse as sp
+
+ES_HEAD = """                       SAMMANDRAGS-FAKTURA       Anges vid betalning!        Sida      {p}
+                                                                      Fakturanr/OCR       Sidantal      3
+                                     Fakturadatum                        57000001
+Se-191 83 SOLLENTUNA            2026-10-22
+"""
+ES_PAGE1 = ES_HEAD.format(p=1) + """
+ Kundnr   Objekt              Ordernr             Leverans(er)
+ 10001   GRUNDOBJ        1000001           01
+ 10001   GRUNDOBJ        1000002           01
+
+                                     Moms 25.00 % beräknad på ( 1000.00    )  250.00
+ Specifikationsnetto  Fakt                              Moms         Öresutj     Summa
+          1 000,00                                                   250,00          0,00         1 250,00
+"""
+ES_ORDER = ES_HEAD.format(p="{p}") + """                          SPECIFIKATION
+    Er handläggare                                             Beställarens referens
+   KALLE                                 {ref}
+    Ordernr           Exp.datum         Period
+   {order}          2026-10-22       202610
+    Kundnr            Objekt
+   10001         GRUNDOBJ
+
+    Antal      Artikelnr         Benämning                         Pris            Rab    Belopp
+                                Lev 01 001 Exp 2026-10-22
+{lines}
+                          Moms 25.00 % beräknad på                       {net}              {vat}
+
+    Varunetto             Exp  Frakt       Emb           Distravg                 Belopp exkl moms betalas ej
+{totals}
+"""
+
+
+def es_doc(order2_totals="               400,00                                                                                   400,00"):
+    o1 = ES_ORDER.format(
+        p=2, ref="1042", order="1000001", net="600,00", vat="150,00",
+        lines="            3 E 10 000 01        TESTPRODUKT KNIVS                          1 000,00 80.00                      600,00",
+        totals="               600,00                                                                                   600,00")
+    o2 = ES_ORDER.format(
+        p=3, ref="TESTKUND 1043", order="1000002", net="400,00", vat="100,00",
+        lines="            1 E 10 000 02       TESTPRODUKT JORDF                  400,00                              400,00\n"
+              "                                  ELEKTRISK ENHET",
+        totals=order2_totals)
+    return ES_PAGE1 + o1 + o2
+
+
+MB = """                                      Faktura
+                                                                                                                        SIDA    1(1)
+                                                                             Faktura nr        4000001               Fakt.datum     26-10-22
+       Ert momsreg.nr.                      Ert ordernummer                 Ordernummer                                Leveransvillkor
+      SE000000000001           1044                    5000001                                             Fritt vårt lager
+
+      Kundnummer                   Godsmärke                      Orderdatum                                     Betaln.villkor
+      10002                                                         26-10-22                            30 Dagar netto
+
+    Rad   Artikel                                                     Följesedel    Avs.dat       Kvantitet    Enh            Brutto         Rabatt            Belopp
+                                                                                                                                         Pris
+      10  3000001                                  5000002    26-10-22       1    ST        3.200,00       %      3.200,00
+        TESTPRODUKT UTTAG
+      20  3000002                                  5000002    26-10-22       2    M         1.234,50       10,00 %      2.222,10
+        TESTKABEL 5G16
+                                                                  Ordertotal                                                              5.422,10
+       Summa före moms Summa moms            Öresutjämning       Totala justeringar                                  Fakt.belopp förf.
+                   5.422,10      1.355,53                                                           SEK    6.777,63
+            Postadress                                 Bankgiro 000-0000
+      Malmbergs Elektriska AB (publ)                  IBAN
+"""
+
+AH = """                        FAKTURA                                          Sida 1
+                                                         Best. datum      Ordernummer     Fakturanummer (anges vid betalning)
+                                           261019       50000001     8521000001
+      Godsmärke                         Betalningsvillkor               Kund IO                        Objektnummer
+      1045                      30 Dagar                       Kunden AB
+
+   Pos   Beskrivning                     Leveransdatum Levererad kvantitet    Enhet     Grundpris          Rabatt/Tillägg     Summa, netto
+          Artikelnummer                                     Restnot. kvantitet
+     1  4000001                  261019               2.00   M             137.00  -82.5%                   47.95
+        TESTKABEL N 7G0.75                              0.00
+           (*5)
+     2  4000002                  261019               1.00   ST            1,200.50                         1,200.50
+        KOPPLINGSDOSA
+
+       Moms                                                    25%                            312.11
+ Summa                     Öresutjämning                           Belopp exkl moms              Momsbelopp            Moms%
+                         0.06                                         1,248.45                   312.11
+"""
+
+HB = """HORNBACH Byggmarknad AB, Varuhus: Helsingborg
+                                                                 Fakturadatum:          11.10.2026
+Faktura Nr.: KOR0600000001
+ Kassadok.-Nr.: 900000000000001/11.10.2026  Varuhus: Helsingborg  Mottagare: Test Person  Lev. sätt: Hämtas
+    1    9000001  Testdimmer LED          1 ST          439,20        439,20   25,00%    109,80
+    2    9000002 LAMPUTTAG DCL 1-v, jordat, inf., takdosa med     2 ST           93,60         187,20   25,00%      46,80
+                         mittstolpe, vit
+ Totalt följesedel                                                                               626,40
+ Kassadok.-Nr.: 900000000000002/12.10.2026  Varuhus: Helsingborg  Mottagare: Test Person  Lev. sätt: Hämtas
+    1    9000003  STRÖMBRYTARE 1-pol/trapp                        1 ST           50,40         50,40   25,00%      12,60
+ Totalt följesedel                                                                                50,40
+ Fakturabelopp                     676,80                                --                         169,20               846,00
+"""
+
+
+def main():
+    # ---- Elektroskandia: two orders, references, discount, reconciliation
+    d = sp.parse_document("Elektroskandia", "invoice", es_doc())
+    assert d["status"] == "ok", d["warnings"]
+    assert d["invoice_number"] == "57000001" and d["invoice_date"] == "2026-10-22"
+    assert d["net_ore"] == 100000 and d["vat_ore"] == 25000
+    o1, o2 = d["orders"]
+    assert o1["order_no"] == "1000001" and o1["refs"][0]["value"] == "1042"
+    assert o1["job_candidates"] == [{"job": 1042, "kind": "exact", "field": "Beställarens referens"}]
+    assert o2["job_candidates"][0] == {"job": 1043, "kind": "embedded", "field": "Beställarens referens"}
+    l1 = o1["lines"][0]
+    assert (l1["article"], l1["e_number"], l1["qty"], l1["unit_price"], l1["discount"], l1["net_ore"]) == \
+        ("E1000001", "1000001", "3", "1000", "80", 60000)
+    assert o2["lines"][0]["description"] == "TESTPRODUKT JORDF ELEKTRISK ENHET"  # description continues
+    assert o2["lines"][0]["discount"] is None
+
+    # freight on an order: kept as an extra amount, not forced onto a line
+    d = sp.parse_document("Elektroskandia", "invoice",
+                          es_doc("               400,00                          50,00                                                   450,00"))
+    assert d["orders"][1]["extra_ore"] == 5000 and d["orders"][1]["order_net_ore"] == 45000
+    assert d["status"] == "mismatch"  # the invoice net (1000) no longer equals lines + extra (1050): visible, not hidden
+
+    # a missing line shows up as a mismatch
+    d = sp.parse_document("Elektroskandia", "invoice", es_doc().replace("400,00                              400,00\n", ""))
+    assert d["status"] != "ok"
+
+    # ---- Malmbergs: dot thousands, two lines, discount percent, reference + supplier order number
+    d = sp.parse_document("Malmbergs", "invoice", MB)
+    assert d["status"] == "ok", d["warnings"]
+    assert d["invoice_number"] == "4000001" and d["invoice_date"] == "2026-10-22"
+    assert d["net_ore"] == 542210 and d["vat_ore"] == 135553
+    o = d["orders"][0]
+    assert o["order_no"] == "5000001" and o["refs"] == [{"field": "Ert ordernummer", "value": "1044", "job": 1044, "kind": "exact"}]
+    assert [(l["article"], l["qty"], l["unit"], l["discount"], l["net_ore"]) for l in o["lines"]] == \
+        [("3000001", "1", "ST", None, 320000), ("3000002", "2", "M", "10", 222210)]
+    assert o["lines"][1]["description"] == "TESTKABEL 5G16"
+
+    # ---- Ahlsell: dot decimals, thousands commas, negative discount printed as -82.5%
+    d = sp.parse_document("Ahlsell", "invoice", AH)
+    assert d["status"] == "ok", d["warnings"]
+    assert d["invoice_number"] == "8521000001" and d["invoice_date"] == "2026-10-19"
+    o = d["orders"][0]
+    assert o["order_no"] == "50000001" and o["refs"][0]["job"] == 1045
+    assert [(l["article"], l["qty"], l["discount"], l["net_ore"], l["description"]) for l in o["lines"]] == \
+        [("4000001", "2", "82.5", 4795, "TESTKABEL N 7G0.75"), ("4000002", "1", None, 120050, "KOPPLINGSDOSA")]
+    assert d["net_ore"] == 124845
+
+    # ---- Hornbach: one section per receipt, no reference, wrapped descriptions
+    d = sp.parse_document("Hornbach", "invoice", HB)
+    assert d["status"] == "ok", d["warnings"]
+    assert d["invoice_number"] == "KOR0600000001" and d["invoice_date"] == "2026-10-11"
+    assert [o["order_no"] for o in d["orders"]] == ["900000000000001", "900000000000002"]
+    assert all(o["refs"] == [] for o in d["orders"])
+    assert d["orders"][0]["lines"][1]["description"].endswith("mittstolpe, vit")
+    assert d["net_ore"] == 67680 and d["lines_net_ore"] == 67680
+
+    # ---- classification: reminders etc. never become costs; unknown only when it reads as an invoice
+    assert sp.parse_document("Elektroskandia", "reminder", es_doc())["status"] == "skipped_type"
+    assert sp.parse_document("Malmbergs", "order", MB)["status"] == "skipped_type"
+    assert sp.parse_document("Elektroskandia", "unknown", "Följesedel 123\nnågot annat")["status"] == "skipped_unknown"
+    assert sp.parse_document("Elektroskandia", "unknown", es_doc())["status"] == "ok"
+    assert sp.parse_document("Hallon", "invoice", "abonnemang")["status"] == "skipped_supplier"
+    assert sp.parse_document("CapitalBox", "invoice", "lån")["status"] == "skipped_supplier"
+    # supplier recognised from the text when the accounting system could not name it
+    assert sp.parse_document(None, "invoice", MB)["supplier"] == "Malmbergs"
+    assert sp.parse_document(None, "unknown", es_doc())["status"] == "ok"
+    # garbage never crashes the sync
+    assert sp.parse_document("Ahlsell", "invoice", "%%% nothing %%%")["status"] in ("no_lines", "error")
+
+    # ---- job number candidates
+    jc = sp.job_candidate
+    assert jc("1042") == (1042, "exact") and jc("#1042") == (1042, "exact") and jc("Job 1042") == (1042, "exact")
+    assert jc("TESTKUND") == (None, None) and jc("TESTKUND 1042") == (1042, "embedded")
+    assert jc("3.200,00") == (None, None) and jc("12") == (None, None)
+    assert sp.num_eu("217,08-") == -sp.num_eu("217,08") and sp.num_dot("-82.5%") == sp.num_dot("-82.5")
+
+    # ---- stored by the sync, idempotent, re-read when the text changes
+    tmp = tempfile.mkdtemp()
+    db = bokforing.open_db(os.path.join(tmp, "i.db"))
+    db.execute("INSERT INTO ext_invoices (ext_id, supplier, document_type, text, text_fetched_at, first_seen, last_seen, updated_at) "
+               "VALUES (1, 'Malmbergs', 'invoice', ?, 100, 1, 1, 1)", (MB,))
+    assert bokforing.parse_pending(db, now=200) == 1
+    assert bokforing.parse_pending(db, now=201) == 0  # nothing new
+    st = db.execute("SELECT parse_status, net_ore, lines_net_ore FROM ext_invoices").fetchone()
+    assert tuple(st) == ("ok", 542210, 542210)
+    assert db.execute("SELECT COUNT(*) FROM ext_lines").fetchone()[0] == 2
+    db.execute("UPDATE ext_invoices SET text = ?, text_fetched_at = 300", (MB.replace("5.422,10", "5.422,11"),))
+    assert bokforing.parse_pending(db, now=400) == 1
+    assert db.execute("SELECT COUNT(*) FROM ext_lines").fetchone()[0] == 2  # replaced, not duplicated
+    assert db.execute("SELECT parse_status FROM ext_invoices").fetchone()[0] == "mismatch"
+    report = bokforing.parse_report(db, 5)
+    assert "Malmbergs" in report and "mismatch" in report and "exact job number" in report
+    assert "TESTPRODUKT" not in report  # the report never contains invoice text
+
+    print("all supplier parser tests passed")
+
+
+if __name__ == "__main__":
+    main()

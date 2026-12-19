@@ -1,0 +1,472 @@
+"""Reads supplier invoice text (from the accounting system's text extraction) into orders and lines.
+
+One parser per supplier, written against real invoice layouts: Elektroskandia (Sonepar), Malmbergs,
+Ahlsell and Hornbach. Anything a parser cannot read is reported as a warning, never guessed: no quantity,
+price, discount or VAT is invented. Money is kept as integer öre; quantities and prices as exact decimals.
+
+Each order carries the references the buyer wrote when ordering (the job number goes there), exactly as
+printed, plus a job-number candidate. Reconciliation compares the sum of the lines against the invoice's own
+totals so any difference stays visible.
+"""
+import re
+from decimal import Decimal, ROUND_HALF_UP
+
+PARSE_VERSION = 1
+
+SUPPLIERS = ("Elektroskandia", "Malmbergs", "Ahlsell", "Hornbach")
+# only these document types may produce material costs; "unknown" only when the text itself says invoice
+COST_TYPES = ("invoice", "credit", "unknown")
+
+
+# ---------------------------------------------------------------- numbers
+
+def num_eu(s):
+    """'1 805,00' / '3.200,00' / '217,08-' -> Decimal."""
+    s = s.strip()
+    neg = s.startswith("-") or s.endswith("-")
+    s = s.strip("-").replace(" ", "").replace("\u00a0", "").replace(".", "").replace(",", ".")
+    d = Decimal(s)
+    return -d if neg else d
+
+
+def num_dot(s):
+    """'1,234.50' / '137.00' / '-82.5%' -> Decimal."""
+    s = s.strip().rstrip("%")
+    neg = s.startswith("-") or s.endswith("-")
+    s = s.strip("-").replace(" ", "").replace(",", "")
+    d = Decimal(s)
+    return -d if neg else d
+
+
+def ore(d):
+    return int((d * 100).to_integral_value(ROUND_HALF_UP))
+
+
+def fmt(d):
+    return format(d.normalize(), "f") if d == d.to_integral() else format(d, "f")
+
+
+EU_AMOUNT = r"-?\d{1,3}(?:[ .]\d{3})+,\d{2}-?|-?\d+,\d{2}-?"
+
+
+# ---------------------------------------------------------------- helpers
+
+def nonblank_after(lines, idx):
+    for j in range(idx + 1, len(lines)):
+        if lines[j].strip():
+            return j, lines[j]
+    return None, None
+
+
+def segments(line):
+    return [p for p in re.split(r"\s{2,}", line.strip()) if p]
+
+
+def find_line(lines, pattern, start=0):
+    rx = re.compile(pattern)
+    for i in range(start, len(lines)):
+        if rx.search(lines[i]):
+            return i
+    return None
+
+
+def job_candidate(ref):
+    """(job number, 'exact' | 'embedded') from a reference string, or (None, None).
+    'exact': the reference is just a job number (maybe with #, J or JOB in front)."""
+    if not ref:
+        return None, None
+    s = ref.strip().upper()
+    m = re.fullmatch(r"(?:#|JOB|J|ORDER|ARBETSORDER|ARB)?[\s:.\-]*(\d{4,6})", s)
+    if m:
+        return int(m.group(1)), "exact"
+    m = re.search(r"(?<![\d.,])(\d{4,6})(?![\d.,])", s)
+    if m:
+        return int(m.group(1)), "embedded"
+    return None, None
+
+
+def new_order(order_no=None):
+    return {"order_no": order_no, "refs": [], "lines": [], "order_net_ore": None, "extra_ore": 0, "warnings": []}
+
+
+def add_ref(order, field, value):
+    value = (value or "").strip()
+    if value:
+        order["refs"].append({"field": field, "value": value})
+
+
+def make_line(order, **kw):
+    kw.setdefault("e_number", None)
+    kw.setdefault("unit", None)
+    kw.setdefault("unit_price", None)
+    kw.setdefault("discount", None)
+    kw["line_no"] = len(order["lines"]) + 1
+    order["lines"].append(kw)
+    return kw
+
+
+def reconcile(doc):
+    """Compare the lines with the totals the invoice itself prints. Sets doc['status']."""
+    orders = doc["orders"]
+    total_lines = sum(l["net_ore"] for o in orders for l in o["lines"])
+    extra = sum(o["extra_ore"] for o in orders)
+    doc["lines_net_ore"] = total_lines
+    if not any(o["lines"] for o in orders):
+        doc["status"] = "no_lines"
+        return
+    problems = []
+    for o in orders:
+        if o["order_net_ore"] is not None:
+            diff = o["order_net_ore"] - sum(l["net_ore"] for l in o["lines"]) - o["extra_ore"]
+            if diff != 0:
+                problems.append(f"order {o['order_no']}: lines differ from the order total by {diff / 100:.2f}")
+    if doc.get("net_ore") is not None:
+        diff = doc["net_ore"] - total_lines - extra
+        # a rounding line (öresutjämning) never touches the net amount, so any difference is real
+        if diff != 0:
+            problems.append(f"invoice net differs from the lines by {diff / 100:.2f}")
+    elif all(o["order_net_ore"] is None for o in orders):
+        doc["status"] = "no_totals"
+        return
+    doc["warnings"].extend(problems)
+    doc["status"] = "mismatch" if problems else "ok"
+
+
+def blank_doc():
+    return {"supplier": None, "invoice_number": None, "invoice_date": None, "net_ore": None, "vat_ore": None,
+            "orders": [], "warnings": [], "status": "unparsed", "lines_net_ore": 0}
+
+
+# ---------------------------------------------------------------- Elektroskandia (Sonepar)
+
+ES_LINE = re.compile(
+    r"^\s*(?P<qty>-?\d+(?:,\d+)?)\s+(?P<art>E\s\d{2}\s\d{3}\s\d{2}|\S+)\s+(?P<desc>.+?)\s+"
+    r"(?P<price>" + EU_AMOUNT + r")(?:\s+(?P<rab>-?\d+(?:[.,]\d+)?))?\s+(?P<amt>" + EU_AMOUNT + r")\s*$")
+
+
+def parse_elektroskandia(text):
+    doc = blank_doc()
+    doc["supplier"] = "Elektroskandia"
+    m = re.search(r"Fakturadatum\s+(\d{6,})", text)
+    pages = re.split(r"SAMMANDRAGS-FAKTURA", text)[1:]
+    by_order = {}
+    for page in pages:
+        lines = page.split("\n")
+        # invoice totals (first page)
+        i = find_line(lines, r"Specifikationsnetto")
+        if i is not None:
+            _, vals = nonblank_after(lines, i)
+            nums = re.findall(EU_AMOUNT, vals or "")
+            if len(nums) >= 2:
+                doc["net_ore"], doc["vat_ore"] = ore(num_eu(nums[0])), ore(num_eu(nums[1]))
+        dm = re.search(r"(20\d\d-\d\d-\d\d)", page)
+        if dm and not doc["invoice_date"]:
+            doc["invoice_date"] = dm.group(1)
+        if "SPECIFIKATION" not in page:
+            continue
+        i = find_line(lines, r"Ordernr\s+Exp\.datum")
+        order_no = None
+        if i is not None:
+            _, vals = nonblank_after(lines, i)
+            mm = re.match(r"\s*(\d+)", vals or "")
+            order_no = mm.group(1) if mm else None
+        order = by_order.get(order_no)
+        if order is None:
+            order = new_order(order_no)
+            by_order[order_no] = order
+            doc["orders"].append(order)
+        i = find_line(lines, r"Beställarens referens")
+        if i is not None:
+            _, vals = nonblank_after(lines, i)
+            segs = segments(vals or "")
+            if len(segs) >= 2:
+                add_ref(order, "Beställarens referens", segs[-1])
+            elif len(segs) == 1:
+                add_ref(order, "Beställarens referens", segs[0])
+                order["warnings"].append("reference line has one value; it may be the handler, not the reference")
+        start = find_line(lines, r"Antal\s+Artikelnr\s+Benämning")
+        if start is None:
+            continue
+        prev = None
+        for raw in lines[start + 1:]:
+            if re.search(r"Moms\s+\d|Varunetto\s+Exp", raw):
+                break
+            if not raw.strip() or re.match(r"\s*Lev\s+\d+", raw):
+                continue
+            mm = ES_LINE.match(raw)
+            if mm:
+                art = mm.group("art")
+                e_num = re.sub(r"\s", "", art)[1:] if re.fullmatch(r"E\s\d{2}\s\d{3}\s\d{2}", art) else None
+                price = num_eu(mm.group("price"))
+                rab = Decimal(mm.group("rab").replace(",", ".")) if mm.group("rab") else None
+                prev = make_line(order, article=re.sub(r"\s", "", art), e_number=e_num, description=mm.group("desc").strip(),
+                                 qty=fmt(num_eu(mm.group("qty"))), unit_price=fmt(price),
+                                 discount=fmt(rab) if rab is not None else None, net_ore=ore(num_eu(mm.group("amt"))),
+                                 raw=raw.strip())
+            elif prev is not None and raw.startswith(" ") and not re.search(EU_AMOUNT + r"\s*$", raw):
+                prev["description"] += " " + raw.strip()  # description continues on the next line
+            else:
+                order["warnings"].append("a line could not be read")
+        i = find_line(lines, r"Varunetto\s+Exp\s+Frakt")
+        if i is not None:
+            _, vals = nonblank_after(lines, i)
+            nums = re.findall(EU_AMOUNT, vals or "")
+            if nums:
+                order["order_net_ore"] = ore(num_eu(nums[-1]))
+                if len(nums) > 2:  # freight, packaging or distribution charge present: keep it, allocate by hand
+                    order["extra_ore"] = order["order_net_ore"] - sum(l["net_ore"] for l in order["lines"])
+    if m:
+        doc["invoice_number"] = m.group(1)
+    return doc
+
+
+# ---------------------------------------------------------------- Malmbergs
+
+MB_LINE = re.compile(
+    r"^\s*(?P<row>\d+)\s+(?P<art>\S+)\s+(?:(?P<note>\d+)\s+)?(?P<date>\d\d-\d\d-\d\d)\s+(?P<qty>-?\d+(?:,\d+)?)\s+"
+    r"(?P<unit>[A-ZÅÄÖ]{1,4})\s+(?P<price>" + EU_AMOUNT + r")(?:\s+(?P<rab>%|-?\d+(?:,\d+)?\s*%?))?\s+(?P<amt>" + EU_AMOUNT + r")\s*$")
+
+
+def yymmdd_dashed(s):
+    y, m, d = s.split("-")
+    return f"20{y}-{m}-{d}"
+
+
+def parse_malmbergs(text):
+    doc = blank_doc()
+    doc["supplier"] = "Malmbergs"
+    lines = text.split("\n")
+    m = re.search(r"Faktura nr\s+(\d+)", text)
+    doc["invoice_number"] = m.group(1) if m else None
+    m = re.search(r"Fakt\.datum\s+(\d\d-\d\d-\d\d)", text)
+    doc["invoice_date"] = yymmdd_dashed(m.group(1)) if m else None
+    order = new_order()
+    doc["orders"].append(order)
+    i = find_line(lines, r"Ert momsreg")
+    if i is not None:
+        _, vals = nonblank_after(lines, i)
+        segs = segments(vals or "")
+        if segs and re.fullmatch(r"SE\d{12}", segs[0]):
+            segs = segs[1:]
+        if segs and not re.fullmatch(r"[\d.,]+", segs[-1]) and len(segs) >= 2 and re.search(r"[a-zåäö]", segs[-1]):
+            segs = segs[:-1]  # delivery terms ("Fritt vårt lager")
+        if len(segs) >= 2:
+            add_ref(order, "Ert ordernummer", segs[0])
+            order["order_no"] = segs[1]
+        elif len(segs) == 1:
+            if job_candidate(segs[0])[1] == "exact" and not re.fullmatch(r"\d{7,}", segs[0]):
+                add_ref(order, "Ert ordernummer", segs[0])
+            else:
+                order["order_no"] = segs[0]
+    i = find_line(lines, r"Kundnummer\s+Godsmärke")
+    if i is not None:
+        _, vals = nonblank_after(lines, i)
+        segs = segments(vals or "")
+        dates = [k for k, s in enumerate(segs) if re.fullmatch(r"\d\d-\d\d-\d\d", s)]
+        if len(segs) >= 3 and dates and dates[0] >= 2:
+            add_ref(order, "Godsmärke", segs[1])
+    start = find_line(lines, r"Rad\s+Artikel\s+Följesedel")
+    prev = None
+    if start is not None:
+        for raw in lines[start + 1:]:
+            if re.search(r"Ordertotal", raw):
+                nums = re.findall(EU_AMOUNT, raw)
+                if nums:
+                    order["order_net_ore"] = ore(num_eu(nums[-1]))
+                break
+            if not raw.strip() or re.match(r"\s*Pris\s*$", raw):
+                continue
+            mm = MB_LINE.match(raw)
+            if mm:
+                price = num_eu(mm.group("price"))
+                rab = mm.group("rab")
+                rabd = None
+                if rab and re.search(r"\d", rab):
+                    rabd = Decimal(rab.replace("%", "").strip().replace(",", "."))
+                prev = make_line(order, article=mm.group("art"), description="", qty=fmt(num_eu(mm.group("qty"))),
+                                 unit=mm.group("unit"), unit_price=fmt(price), discount=fmt(rabd) if rabd is not None else None,
+                                 net_ore=ore(num_eu(mm.group("amt"))), raw=raw.strip())
+                if mm.group("note"):
+                    prev["delivery_note"] = mm.group("note")
+            elif prev is not None and not re.search(EU_AMOUNT + r"\s*$", raw):
+                prev["description"] = (prev["description"] + " " + raw.strip()).strip()
+            else:
+                order["warnings"].append("a line could not be read")
+    i = find_line(lines, r"Summa före moms")
+    if i is not None:
+        _, vals = nonblank_after(lines, i)
+        nums = re.findall(EU_AMOUNT, vals or "")
+        if len(nums) >= 2:
+            doc["net_ore"], doc["vat_ore"] = ore(num_eu(nums[0])), ore(num_eu(nums[1]))
+    return doc
+
+
+# ---------------------------------------------------------------- Ahlsell
+
+AH_LINE = re.compile(
+    r"^\s*(?P<pos>\d+)\s+(?P<art>\S+)\s+(?P<date>\d{6})\s+(?P<qty>-?[\d.,]+)\s+(?P<unit>[A-ZÅÄÖa-zåäö]{1,4})\s+"
+    r"(?P<price>-?[\d.,]+)(?:\s+(?P<rab>-?[\d.,]+\s*%))?\s+(?P<amt>-?[\d.,]+)\s*$")
+
+
+def parse_ahlsell(text):
+    doc = blank_doc()
+    doc["supplier"] = "Ahlsell"
+    lines = text.split("\n")
+    order = new_order()
+    doc["orders"].append(order)
+    i = find_line(lines, r"Best\. datum\s+Ordernummer")
+    if i is not None:
+        _, vals = nonblank_after(lines, i)
+        nums = re.findall(r"\d+", vals or "")
+        if len(nums) >= 3:
+            order["order_no"], doc["invoice_number"] = nums[1], nums[2]
+            d = nums[0]
+            doc["invoice_date"] = f"20{d[:2]}-{d[2:4]}-{d[4:6]}" if len(d) == 6 else None
+    i = find_line(lines, r"Godsmärke\s+Betalningsvillkor")
+    if i is not None:
+        _, vals = nonblank_after(lines, i)
+        segs = segments(vals or "")
+        pay = next((k for k, s in enumerate(segs) if re.search(r"\d+\s*Dagar|Kontant|netto", s, re.I)), None)
+        if pay is not None:
+            add_ref(order, "Godsmärke", " ".join(segs[:pay]))
+            rest = segs[pay + 1:]
+            if rest:
+                add_ref(order, "Kund IO", rest[0])
+            if len(rest) > 1:
+                add_ref(order, "Objektnummer", rest[1])
+    start = find_line(lines, r"Pos\s+Beskrivning")
+    prev = None
+    if start is not None:
+        for k in range(start + 2, len(lines)):
+            raw = lines[k]
+            if re.match(r"\s*Moms\s", raw) or re.search(r"Skanna med din bankapp", raw):
+                break
+            if not raw.strip():
+                continue
+            mm = AH_LINE.match(raw)
+            if mm:
+                rab = mm.group("rab")
+                rabd = abs(num_dot(rab)) if rab else None  # printed as -82.5%
+                prev = make_line(order, article=mm.group("art"), description="", qty=fmt(num_dot(mm.group("qty"))),
+                                 unit=mm.group("unit"), unit_price=fmt(num_dot(mm.group("price"))),
+                                 discount=fmt(rabd) if rabd is not None else None,
+                                 net_ore=ore(num_dot(mm.group("amt"))), raw=raw.strip())
+            elif prev is not None and not prev["description"]:
+                prev["description"] = segments(raw)[0]  # the rest of the row is the not-yet-delivered quantity
+            elif re.match(r"\s*\(\*\d+\)", raw) or prev is not None:
+                continue
+            else:
+                order["warnings"].append("a line could not be read")
+    i = find_line(lines, r"Belopp exkl moms\s+Momsbelopp")
+    if i is not None:
+        _, vals = nonblank_after(lines, i)
+        nums = re.findall(r"-?\d[\d,]*\.\d{2}", vals or "")
+        if len(nums) >= 2:
+            doc["net_ore"], doc["vat_ore"] = ore(num_dot(nums[-2])), ore(num_dot(nums[-1]))
+    return doc
+
+
+# ---------------------------------------------------------------- Hornbach
+
+HB_LINE = re.compile(
+    r"^\s*(?P<pos>\d+)\s+(?P<art>\d{5,9})\s+(?P<desc>.+?)\s+(?P<qty>-?\d+(?:,\d+)?)\s+(?P<unit>[A-ZÅÄÖ]{1,4})\s+"
+    r"(?P<price>" + EU_AMOUNT + r")\s+(?P<amt>" + EU_AMOUNT + r")\s+(?P<vatpct>\d+,\d+)%\s+(?P<vat>" + EU_AMOUNT + r")\s*$")
+
+
+def parse_hornbach(text):
+    doc = blank_doc()
+    doc["supplier"] = "Hornbach"
+    lines = text.split("\n")
+    m = re.search(r"Faktura Nr\.:\s*(\S+)", text)
+    doc["invoice_number"] = m.group(1) if m else None
+    m = re.search(r"Fakturadatum:\s*(\d\d)\.(\d\d)\.(\d{4})", text)
+    doc["invoice_date"] = f"{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else None
+    order = None
+    prev = None
+    for raw in lines:
+        km = re.search(r"Kassadok\.-Nr\.:\s*(\S+)", raw)
+        if km:
+            order = new_order(km.group(1).split("/")[0])  # one section per receipt; Hornbach prints no customer reference
+            doc["orders"].append(order)
+            prev = None
+            continue
+        if order is None:
+            continue
+        if re.match(r"\s*Totalt följesedel", raw):
+            nums = re.findall(EU_AMOUNT, raw)
+            if nums:
+                order["order_net_ore"] = ore(num_eu(nums[-1]))
+            prev = None
+            continue
+        mm = HB_LINE.match(raw)
+        if mm:
+            prev = make_line(order, article=mm.group("art"), description=mm.group("desc").strip(),
+                             qty=fmt(num_eu(mm.group("qty"))), unit=mm.group("unit"), unit_price=fmt(num_eu(mm.group("price"))),
+                             net_ore=ore(num_eu(mm.group("amt"))), raw=raw.strip())
+        elif prev is not None and raw.strip() and raw.startswith(" ") and not re.search(EU_AMOUNT + r"\s*$", raw):
+            prev["description"] += " " + raw.strip()
+    m = re.search(r"Fakturabelopp\s+(" + EU_AMOUNT + r")\s+--\s+(" + EU_AMOUNT + r")", text)
+    if m:
+        doc["net_ore"], doc["vat_ore"] = ore(num_eu(m.group(1))), ore(num_eu(m.group(2)))
+    return doc
+
+
+PARSERS = {"Elektroskandia": parse_elektroskandia, "Malmbergs": parse_malmbergs,
+           "Ahlsell": parse_ahlsell, "Hornbach": parse_hornbach}
+
+# how an invoice from each supplier announces itself, used when the accounting system could not name the supplier
+SIGNATURES = (
+    ("Elektroskandia", r"SAMMANDRAGS-FAKTURA|Sonepar|Elektroskandia"),
+    ("Malmbergs", r"Malmbergs Elektriska"),
+    ("Ahlsell", r"Ahlsell Sverige"),
+    ("Hornbach", r"HORNBACH"),
+)
+INVOICE_MARKERS = {
+    "Elektroskandia": r"SAMMANDRAGS-FAKTURA",
+    "Malmbergs": r"Faktura nr\s+\d",
+    "Ahlsell": r"^\s*(?:KREDIT)?FAKTURA\b",
+    "Hornbach": r"Faktura Nr\.",
+}
+
+
+def detect_supplier(meta_supplier, text):
+    if meta_supplier in PARSERS:
+        return meta_supplier
+    for name, pat in SIGNATURES:
+        if re.search(pat, text or "", re.I if name != "Elektroskandia" else 0):
+            return name
+    return meta_supplier
+
+
+def parse_document(meta_supplier, doc_type, text):
+    """Returns a parsed document dict. doc['status'] is one of: ok, mismatch, no_totals, no_lines,
+    skipped_type (a reminder, statement, order confirmation... never a cost), skipped_supplier (not a material
+    supplier), skipped_unknown (unclassified and does not read as an invoice), error."""
+    supplier = detect_supplier(meta_supplier, text)
+    doc = blank_doc()
+    doc["supplier"] = supplier
+    if supplier not in PARSERS:
+        doc["status"] = "skipped_supplier"
+        return doc
+    if (doc_type or "unknown") not in COST_TYPES:
+        doc["status"] = "skipped_type"
+        return doc
+    if (doc_type or "unknown") == "unknown" and not re.search(INVOICE_MARKERS[supplier], text or "", re.M):
+        doc["status"] = "skipped_unknown"
+        return doc
+    try:
+        doc = PARSERS[supplier](text or "")
+    except Exception as e:  # a layout we did not expect must never break the sync
+        doc["status"] = "error"
+        doc["warnings"].append(f"parser error: {type(e).__name__}")
+        return doc
+    for o in doc["orders"]:
+        o["job_candidates"] = []
+        for r in o["refs"]:
+            job, kind = job_candidate(r["value"])
+            r["job"], r["kind"] = job, kind
+            if job:
+                o["job_candidates"].append({"job": job, "kind": kind, "field": r["field"]})
+        doc["warnings"].extend(o["warnings"])
+    reconcile(doc)
+    return doc

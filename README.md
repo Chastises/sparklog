@@ -91,7 +91,7 @@ Development reset: Admin has a "Reset all data" button (type RESET to confirm). 
 ## Supplier invoices from the accounting system
 
 SparkLog does not fetch invoices from email itself any more (the old mailbox import in `mailimport.py` is off unless
-`SPARKLOG_IMAP_HOST` is set, and is being replaced). The accounting system (BELB) owns the invoices and offers a
+`SPARKLOG_IMAP_HOST` is set, and is being replaced). The accounting system owns the invoices and offers a
 read-only Invoice API. SparkLog reads it, keeps its own copy of the metadata and text in `invoices.db`, and never writes
 to the accounting system. It is on automatically when `/etc/sparklog/secrets/invoice_api_key` exists (or
 `SPARKLOG_INVOICE_API` is set); the sync runs every 5 minutes. TLS verification is always on.

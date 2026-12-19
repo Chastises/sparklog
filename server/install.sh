@@ -12,7 +12,7 @@ apt-get update -qq
 apt-get install -y -qq python3 poppler-utils curl openssl >/dev/null
 
 mkdir -p "$DIR"
-for f in server.py catalog.py invoice.py mailimport.py bokforing.py; do
+for f in server.py catalog.py invoice.py mailimport.py bokforing.py supplier_parse.py; do
   curl -fsSL "$BASE/$f" -o "$DIR/$f"
 done
 
