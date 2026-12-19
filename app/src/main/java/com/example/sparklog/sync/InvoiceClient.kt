@@ -28,7 +28,7 @@ data class InvInvoice(
     val extId: Int, val supplier: String, val number: String, val date: String, val type: String, val parseStatus: String,
     val warnings: List<String>, val netOre: Long?, val linesNetOre: Long, val state: String, val orders: List<InvOrder>,
 )
-data class InvList(val counts: Map<String, Int>, val total: Int, val items: List<InvInvoice>)
+data class InvList(val counts: Map<String, Int>, val total: Int, val items: List<InvInvoice>, val archiveDays: Int = 0)
 data class InvJobLine(
     val extId: Int, val supplier: String, val invoiceNumber: String, val invoiceDate: String, val orderNo: String, val lineKey: String,
     val article: String, val eNumber: String, val description: String, val qty: String, val unit: String, val unitPrice: String,
@@ -108,12 +108,13 @@ object InvoiceClient {
     }
 
     /** state: open, matched, failed or all. Blocking. */
-    fun list(prefs: Prefs, state: String, limit: Int = 100, extId: Int? = null): InvList {
-        val path = "/invoices/list?state=$state&limit=$limit" + (extId?.let { "&id=$it" } ?: "")
+    fun list(prefs: Prefs, state: String, limit: Int = 100, extId: Int? = null, query: String = ""): InvList {
+        val path = "/invoices/list?state=$state&limit=$limit" + (extId?.let { "&id=$it" } ?: "") +
+            (if (query.isNotBlank()) "&q=" + java.net.URLEncoder.encode(query.trim(), "UTF-8") else "")
         val o = JSONObject(exec(request(prefs, path).get().build()))
         val c = o.getJSONObject("counts")
         val items = o.getJSONArray("items")
-        return InvList(c.keys().asSequence().associateWith { c.optInt(it) }, o.optInt("total"), (0 until items.length()).map { invoice(items.getJSONObject(it)) })
+        return InvList(c.keys().asSequence().associateWith { c.optInt(it) }, o.optInt("total"), (0 until items.length()).map { invoice(items.getJSONObject(it)) }, o.optInt("archiveDays"))
     }
 
     fun jobCosts(prefs: Prefs, jobId: String): InvJobCosts {
@@ -153,9 +154,9 @@ object InvoiceClient {
     fun clearLines(prefs: Prefs, extId: Int, lineKeys: List<String>) =
         post(prefs, "/invoices/assign", JSONObject().put("extId", extId).put("clear", JSONArray(lineKeys)))
 
-    /** Marks every open order dated before [date] (yyyy-MM-dd) as "not for any job". Returns how many invoices changed. */
-    fun ignoreBefore(prefs: Prefs, date: String): Int {
-        val body = JSONObject().put("ignoreBefore", date).toString().toRequestBody(json)
+    /** Open invoices older than [days] are archived automatically (0 = never). Applies at once. Returns how many were archived. */
+    fun setArchiveDays(prefs: Prefs, days: Int): Int {
+        val body = JSONObject().put("archiveDays", days).toString().toRequestBody(json)
         return JSONObject(exec(request(prefs, "/invoices/assign").post(body).build())).optInt("invoices")
     }
 

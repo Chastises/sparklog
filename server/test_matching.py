@@ -149,6 +149,25 @@ def unit():
     except matching.AssignError:
         pass
     assert {v["extId"]: v["state"] for v in matching.list_invoices(db2, JOBS, CUSTOMERS, state="all")["items"]}[1] == "matched"
+
+    # ---- archive view, search, and the automatic archive after N days
+    db3 = bokforing.open_db(":memory:")
+    matching.open_db(db3)
+    build(db3)
+    assert [v["extId"] for v in matching.list_invoices(db3, JOBS, CUSTOMERS, state="archive")["items"]] == [1]
+    assert [v["extId"] for v in matching.list_invoices(db3, JOBS, CUSTOMERS, state="all", q="elektroskandia")["items"]] == [3, 2]
+    assert [v["extId"] for v in matching.list_invoices(db3, JOBS, CUSTOMERS, state="all", q="b2")["items"]] == [2]
+    assert matching.list_invoices(db3, JOBS, CUSTOMERS, state="all", q="nothing like this")["items"] == []
+    assert matching.archive_days(db3) == 0 and matching.apply_auto_archive(db3, JOBS, CUSTOMERS, today="2030-01-01") == 0
+    matching.set_archive_days(db3, 30)
+    assert matching.apply_auto_archive(db3, JOBS, CUSTOMERS, today="2026-02-20") == 0   # 30 days back = Jan 21: nothing older
+    assert matching.apply_auto_archive(db3, JOBS, CUSTOMERS, today="2026-03-10") == 2   # Feb 8: invoices 2 and 3 are older
+    assert sorted(v["extId"] for v in matching.list_invoices(db3, JOBS, CUSTOMERS, state="archive")["items"]) == [1, 2, 3]
+    assert matching.list_invoices(db3, JOBS, CUSTOMERS, state="open")["items"] == []
+    try:
+        matching.set_archive_days(db3, -1); raise AssertionError("expected an error")
+    except matching.AssignError:
+        pass
     print("ok unit tests")
 
 
@@ -205,6 +224,8 @@ def http():
         call("POST", "/admin/reset", {"confirm": "RESET"})
         assert call("GET", "/invoices/list?state=all")["total"] == 3
         assert call("GET", "/invoices/job?jobId=j2")["totalOre"] == 0
+        assert call("POST", "/invoices/assign", {"archiveDays": 45})["archiveDays"] == 45
+        assert call("GET", "/invoices/list?state=archive&q=ahl")["archiveDays"] == 45
         print("ok http tests")
     finally:
         proc.terminate()

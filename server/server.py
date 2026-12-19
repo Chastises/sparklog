@@ -242,9 +242,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/invoices/list":
                 jobs, customers = self._jobs_customers()
                 one = qs.get("id", [""])[0]
-                return self._send(200, matching.list_invoices(
+                matching.apply_auto_archive(db, jobs, customers)
+                out = matching.list_invoices(
                     db, jobs, customers, state=qs.get("state", ["open"])[0], limit=num("limit", 30, 1, 100),
-                    offset=num("offset", 0, 0, 100000), ext_id=int(one) if one.isdigit() else None))
+                    offset=num("offset", 0, 0, 100000), ext_id=int(one) if one.isdigit() else None,
+                    q=qs.get("q", [""])[0][:80])
+                out["archiveDays"] = matching.archive_days(db)
+                return self._send(200, out)
             if path == "/invoices/job":
                 jobs, customers = self._jobs_customers()
                 return self._send(200, matching.job_costs(db, qs.get("jobId", [""])[0], jobs, customers))
@@ -277,6 +281,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(413, {"error": "bad body size"})
             body = json.loads(self.rfile.read(length))
             jobs, customers = self._jobs_customers()
+            if "archiveDays" in body:
+                try:
+                    days = matching.set_archive_days(db, body["archiveDays"])
+                except matching.AssignError as e:
+                    return self._send(400, {"error": str(e)})
+                return self._send(200, {"ok": True, "archiveDays": days, "invoices": matching.apply_auto_archive(db, jobs, customers)})
             if body.get("ignoreBefore"):
                 try:
                     n = matching.ignore_open_before(db, jobs, customers, str(body["ignoreBefore"]))

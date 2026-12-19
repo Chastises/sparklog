@@ -24,7 +24,11 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.RadioButton
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SegmentedButton
@@ -76,7 +80,7 @@ private fun stateLabel(state: String) = when (state) {
     "matched" -> "Matched"
     "partial" -> "Partly allocated"
     "suggested" -> "Suggestion waiting"
-    "ignored" -> "Ignored (not for any job)"
+    "ignored" -> "Archived, not for any job"
     else -> "Needs a job"
 }
 
@@ -98,29 +102,37 @@ private fun invoiceTitle(i: InvInvoice) = listOf(i.supplier, i.number).filter { 
 
 // ---------------------------------------------------------------- the list
 
-/** Supplier invoices read from the accounting system, with the job each order belongs to. */
+/** Supplier invoices read from the accounting system. The list only shows what still needs a job; handled ones live in the archive. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun InvoicesScreen(vm: MainVm) {
     val scope = rememberCoroutineScope()
-    var filter by remember { mutableStateOf("open") }
+    var mode by remember { mutableStateOf("open") } // open, archive, failed
+    var query by remember { mutableStateOf("") }
     var limit by remember { mutableIntStateOf(100) }
     var reload by remember { mutableIntStateOf(0) }
     var data by remember { mutableStateOf<InvList?>(null) }
+    var counts by remember { mutableStateOf<Map<String, Int>>(emptyMap()) }
+    var archiveDays by remember { mutableIntStateOf(0) }
     var error by remember { mutableStateOf<String?>(null) }
+    var notice by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var open by remember { mutableStateOf<Int?>(null) }
-    var cleanup by remember { mutableStateOf(false) }
-    var notice by remember { mutableStateOf<String?>(null) }
+    var menu by remember { mutableStateOf(false) }
+    var settings by remember { mutableStateOf(false) }
 
-    LaunchedEffect(filter, limit, reload) {
+    LaunchedEffect(mode, limit, reload, query) {
         if (vm.prefs.serverUrl.isBlank() || vm.prefs.token.isBlank()) {
             error = "Set up the server in Admin first."
             return@LaunchedEffect
         }
+        if (mode == "archive" && query.isNotBlank()) kotlinx.coroutines.delay(300) // wait for typing to pause
         loading = true
         try {
-            data = withContext(Dispatchers.IO) { InvoiceClient.list(vm.prefs, filter, limit) }
+            val r = withContext(Dispatchers.IO) { InvoiceClient.list(vm.prefs, mode, limit, query = if (mode == "archive") query else "") }
+            data = r
+            counts = r.counts
+            archiveDays = r.archiveDays
             error = null
         } catch (e: Exception) {
             error = e.message ?: e.javaClass.simpleName
@@ -129,52 +141,96 @@ fun InvoicesScreen(vm: MainVm) {
     }
 
     Column(Modifier.fillMaxSize()) {
-        val counts = data?.counts.orEmpty()
         val needs = (counts["unmatched"] ?: 0) + (counts["suggested"] ?: 0) + (counts["partial"] ?: 0)
-        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                if (data == null) "Supplier invoices" else "$needs need a job · ${counts["matched"] ?: 0} matched",
-                style = MaterialTheme.typography.titleSmall, modifier = Modifier.weight(1f),
-            )
-            TextButton(enabled = !loading, onClick = {
-                scope.launch {
-                    try { withContext(Dispatchers.IO) { InvoiceClient.syncNow(vm.prefs) } } catch (e: Exception) { error = e.message }
-                    kotlinx.coroutines.delay(1500)
-                    reload++
-                }
-            }) { Text("Fetch new") }
-        }
-        val filters = listOf("open" to "Open", "matched" to "Matched", "ignored" to "Ignored", "failed" to "Problems")
-        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
-            filters.forEachIndexed { i, (id, label) ->
-                SegmentedButton(
-                    selected = filter == id, onClick = { filter = id },
-                    shape = SegmentedButtonDefaults.itemShape(i, filters.size), icon = {},
-                ) { Text(if (id == "failed" && (counts["failed"] ?: 0) > 0) "$label (${counts["failed"]})" else label) }
+        val problems = counts["failed"] ?: 0
+        Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (mode != "open") {
+                IconButton(onClick = { mode = "open"; query = "" }) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Back") }
             }
+            Column(Modifier.weight(1f).padding(vertical = 8.dp)) {
+                Text(
+                    when (mode) { "archive" -> "Archive"; "failed" -> "Needs checking"; else -> "Supplier invoices" },
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                if (mode == "open") {
+                    Text(
+                        if (data == null) "" else if (needs == 0) "Nothing waiting" else "$needs waiting for a job",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+            Box {
+                IconButton(onClick = { menu = true }) { Icon(Icons.Default.MoreVert, "More") }
+                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                    DropdownMenuItem(text = { Text("Archive") }, onClick = { menu = false; mode = "archive"; limit = 100 })
+                    if (problems > 0) DropdownMenuItem(text = { Text("Needs checking ($problems)") }, onClick = { menu = false; mode = "failed" })
+                    DropdownMenuItem(text = { Text("Fetch new invoices") }, onClick = {
+                        menu = false
+                        scope.launch {
+                            try { withContext(Dispatchers.IO) { InvoiceClient.syncNow(vm.prefs) } } catch (e: Exception) { error = e.message }
+                            kotlinx.coroutines.delay(1500)
+                            reload++
+                        }
+                    })
+                    DropdownMenuItem(text = { Text("Auto-archive\u2026") }, onClick = { menu = false; settings = true })
+                }
+            }
+        }
+        if (mode == "archive") {
+            OutlinedTextField(
+                value = query, onValueChange = { query = it }, singleLine = true,
+                placeholder = { Text("Search supplier, number, reference or product") },
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            )
         }
         if (loading && data == null) Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         error?.let { Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) }
         notice?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.primary) }
-        if (filter == "open" && (data?.items?.isNotEmpty() == true)) {
-            TextButton(onClick = { cleanup = true }, modifier = Modifier.padding(horizontal = 8.dp)) { Text("Clean up old ones\u2026") }
-        }
         val items = data?.items.orEmpty()
-        LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 24.dp)) {
+            if (mode == "open" && problems > 0 && error == null) {
+                item {
+                    Card(
+                        onClick = { mode = "failed" },
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                        colors = androidx.compose.material3.CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer),
+                    ) {
+                        Text(
+                            if (problems == 1) "1 invoice could not be read completely. Tap to check it."
+                            else "$problems invoices could not be read completely. Tap to check them.",
+                            Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onErrorContainer,
+                        )
+                    }
+                }
+            }
             if (data != null && items.isEmpty() && error == null) {
                 item {
                     Text(
-                        when (filter) {
-                            "open" -> "Nothing waits for a job."
-                            "matched" -> "No matched invoices yet."
-                            "ignored" -> "Nothing has been ignored."
-                            else -> "All invoices were read without problems."
+                        when (mode) {
+                            "open" -> "All caught up. New invoices show up here when they need a job."
+                            "archive" -> if (query.isBlank()) "Nothing in the archive yet." else "No invoice matches that."
+                            else -> "Everything was read completely."
                         },
                         Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
-            items(items, key = { it.extId }) { inv -> InvoiceCard(inv) { open = inv.extId } }
+            items(items, key = { it.extId }) { inv ->
+                InvoiceCard(
+                    inv, onClick = { open = inv.extId },
+                    onArchive = if (mode == "open" && inv.state != "partial") ({
+                        scope.launch {
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    inv.orders.filter { it.state == "unmatched" || it.state == "suggested" }
+                                        .forEach { InvoiceClient.assignOrder(vm.prefs, inv.extId, it.idx, "") }
+                                }
+                                reload++
+                            } catch (e: Exception) { error = e.message ?: e.javaClass.simpleName }
+                        }
+                    }) else null,
+                )
+            }
             val total = data?.total ?: 0
             if (total > items.size) {
                 item { TextButton(onClick = { limit += 100 }, modifier = Modifier.padding(8.dp)) { Text("Show more (${total - items.size} left)") } }
@@ -182,36 +238,40 @@ fun InvoicesScreen(vm: MainVm) {
         }
     }
 
-    if (cleanup) {
-        val today = LocalDate.now()
-        val options = listOf(
-            "Older than 1 month" to today.minusDays(30).toString(),
-            "Older than 3 months" to today.minusDays(90).toString(),
-            "All open ones" to today.plusDays(1).toString(),
-        )
+    if (settings) {
+        var pick by remember { mutableIntStateOf(archiveDays) }
         AlertDialog(
-            onDismissRequest = { cleanup = false },
-            title = { Text("Clean up open invoices") },
+            onDismissRequest = { settings = false },
+            title = { Text("Auto-archive") },
             text = {
                 Column {
-                    Text("Marks open invoices as \"not for any job\", for orders that are already invoiced or will never match. " +
-                        "Invoices with a job are never touched, and you can bring any back from the Ignored list.")
-                    options.forEach { (label, date) ->
-                        TextButton(onClick = {
-                            cleanup = false
-                            scope.launch {
-                                try {
-                                    val n = withContext(Dispatchers.IO) { InvoiceClient.ignoreBefore(vm.prefs, date) }
-                                    notice = if (n == 1) "1 invoice ignored" else "$n invoices ignored"
-                                    reload++
-                                } catch (e: Exception) { error = e.message ?: e.javaClass.simpleName }
-                            }
-                        }) { Text(label) }
+                    Text(
+                        "Invoices that still have no job after this long are moved to the archive on their own. " +
+                            "Invoices with a job are never touched, and you can always find archived ones with the search.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    listOf(0 to "Never", 30 to "After 30 days", 60 to "After 60 days", 90 to "After 90 days").forEach { (days, label) ->
+                        Row(Modifier.fillMaxWidth().clickable { pick = days }, verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(selected = pick == days, onClick = { pick = days })
+                            Text(label)
+                        }
                     }
                 }
             },
-            confirmButton = {},
-            dismissButton = { TextButton(onClick = { cleanup = false }) { Text("Cancel") } },
+            confirmButton = {
+                TextButton(onClick = {
+                    settings = false
+                    scope.launch {
+                        try {
+                            val n = withContext(Dispatchers.IO) { InvoiceClient.setArchiveDays(vm.prefs, pick) }
+                            notice = if (n > 0) "$n invoices archived" else null
+                            reload++
+                        } catch (e: Exception) { error = e.message ?: e.javaClass.simpleName }
+                    }
+                }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { settings = false }) { Text("Cancel") } },
         )
     }
 
@@ -224,9 +284,9 @@ fun InvoicesScreen(vm: MainVm) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun InvoiceCard(inv: InvInvoice, onClick: () -> Unit) {
+private fun InvoiceCard(inv: InvInvoice, onClick: () -> Unit, onArchive: (() -> Unit)?) {
     Card(onClick = onClick, modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
-        Column(Modifier.padding(horizontal = 16.dp, vertical = 12.dp)) {
+        Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 12.dp, bottom = if (onArchive != null) 4.dp else 12.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(invoiceTitle(inv), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                 Text(kr(inv.linesNetOre) + " kr", style = MaterialTheme.typography.titleSmall)
@@ -237,9 +297,18 @@ private fun InvoiceCard(inv: InvInvoice, onClick: () -> Unit) {
             )
             val refs = inv.orders.flatMap { o -> o.refs.map { it.value } }.distinct().joinToString(", ")
             if (refs.isNotBlank()) Text("Reference: $refs", style = MaterialTheme.typography.bodyMedium)
-            Text(stateLabel(inv.state), color = stateColor(inv.state), style = MaterialTheme.typography.labelLarge)
+            val jobs = inv.orders.flatMap { o -> o.lines.flatMap { l -> l.alloc.filter { it.jobId.isNotBlank() }.map { it.jobNo } } }.distinct()
+            Text(
+                if (inv.state == "matched" && jobs.isNotEmpty()) "Job " + jobs.joinToString(", ") { jobNo(it) } else stateLabel(inv.state),
+                color = stateColor(inv.state), style = MaterialTheme.typography.labelLarge,
+            )
             if (inv.parseStatus != "ok") {
                 Text("Check this one: the lines do not add up to the invoice", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelMedium)
+            }
+            if (onArchive != null) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    TextButton(onClick = onArchive) { Text("Archive") }
+                }
             }
         }
     }
@@ -352,7 +421,7 @@ fun InvoiceDetailScreen(vm: MainVm, extId: Int, onBack: () -> Unit) {
                                         change { InvoiceClient.clearLines(vm.prefs, extId, o.lines.filter { it.method == "manual" }.map { it.key }) }
                                     }) { Text("Put back in Open") }
                                 } else if (o.state != "matched") {
-                                    TextButton(onClick = { change { InvoiceClient.assignOrder(vm.prefs, extId, o.idx, "") } }) { Text("Not for any job") }
+                                    TextButton(onClick = { change { InvoiceClient.assignOrder(vm.prefs, extId, o.idx, "") } }) { Text("Archive") }
                                 }
                             }
                         }

@@ -188,8 +188,10 @@ def invoice_view(db, inv, jobs, customers):
     return view
 
 
-def list_invoices(db, jobs, customers, state="open", limit=30, offset=0, ext_id=None):
-    """state: 'open' (needs a decision), 'matched', 'ignored' (decided: no job), 'failed' (could not be read properly) or 'all'."""
+def list_invoices(db, jobs, customers, state="open", limit=30, offset=0, ext_id=None, q=None):
+    """state: 'open' (needs a decision), 'archive' (handled: matched or not for any job), 'matched', 'ignored' (decided: no
+    job), 'failed' (could not be read properly) or 'all'. q: only invoices whose supplier, number, order, reference or
+    lines contain this text."""
     where, args = ["document_type IN ('invoice','credit','unknown')", "parse_status IN ('ok','mismatch','no_totals','no_lines')"], []
     if ext_id is not None:
         where, args = ["ext_id = ?"], [ext_id]
@@ -211,10 +213,18 @@ def list_invoices(db, jobs, customers, state="open", limit=30, offset=0, ext_id=
     if ext_id is None:
         if state == "open":
             views = [v for v in views if v["state"] not in ("matched", "ignored")]
+        elif state == "archive":
+            views = [v for v in views if v["state"] in ("matched", "ignored")]
         elif state in ("matched", "ignored"):
             views = [v for v in views if v["state"] == state]
         elif state == "failed":
             views = [v for v in views if v["parseStatus"] != "ok"]
+        needle = norm(q or "")
+        if needle:
+            views = [v for v in views if needle in norm(" ".join(
+                [v["supplier"] or "", v["invoiceNumber"] or "", v["invoiceDate"] or ""] +
+                [f"{o['orderNo'] or ''} " + " ".join(r["value"] for r in o["refs"]) + " " +
+                 " ".join(f"{l['description'] or ''} {l['article'] or ''}" for l in o["lines"]) for o in v["orders"]]))]
     return {"counts": counts, "total": len(views), "items": views[offset:offset + limit]}
 
 
@@ -316,3 +326,31 @@ def ignore_open_before(db, jobs, customers, before, now=None):
                 hit = True
         changed += hit
     return changed
+
+
+def archive_days(db):
+    """Open invoices older than this many days are archived automatically (0 = never)."""
+    row = db.execute("SELECT value FROM ext_sync_state WHERE key = 'archive_days'").fetchone()
+    try:
+        return max(0, int(row[0])) if row else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def set_archive_days(db, days):
+    days = int(days)
+    if days < 0 or days > 3650:
+        raise AssignError("days must be between 0 and 3650")
+    with db:
+        db.execute("INSERT OR REPLACE INTO ext_sync_state (key, value) VALUES ('archive_days', ?)", (str(days),))
+    return days
+
+
+def apply_auto_archive(db, jobs, customers, today=None):
+    """Archives open invoices older than the chosen number of days. Cheap to call often. Returns how many changed."""
+    days = archive_days(db)
+    if not days:
+        return 0
+    import datetime
+    base = datetime.date.fromisoformat(today) if today else datetime.date.today()
+    return ignore_open_before(db, jobs, customers, (base - datetime.timedelta(days=days)).isoformat())
