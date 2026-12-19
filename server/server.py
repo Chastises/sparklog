@@ -276,7 +276,13 @@ class Handler(BaseHTTPRequestHandler):
             if length <= 0 or length > 256 * 1024:
                 return self._send(413, {"error": "bad body size"})
             body = json.loads(self.rfile.read(length))
-            jobs, _ = self._jobs_customers()
+            jobs, customers = self._jobs_customers()
+            if body.get("ignoreBefore"):
+                try:
+                    n = matching.ignore_open_before(db, jobs, customers, str(body["ignoreBefore"]))
+                except matching.AssignError as e:
+                    return self._send(400, {"error": str(e)})
+                return self._send(200, {"ok": True, "invoices": n})
             try:
                 out = matching.assign(db, jobs, int(body["extId"]), entries=body.get("entries"),
                                       order_idx=body.get("orderIdx"), job_id=body.get("jobId"),

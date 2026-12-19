@@ -76,6 +76,7 @@ private fun stateLabel(state: String) = when (state) {
     "matched" -> "Matched"
     "partial" -> "Partly allocated"
     "suggested" -> "Suggestion waiting"
+    "ignored" -> "Ignored (not for any job)"
     else -> "Needs a job"
 }
 
@@ -83,6 +84,7 @@ private fun stateLabel(state: String) = when (state) {
 private fun stateColor(state: String): Color = when (state) {
     "matched" -> MaterialTheme.colorScheme.primary
     "unmatched" -> MaterialTheme.colorScheme.error
+    "ignored" -> MaterialTheme.colorScheme.onSurfaceVariant
     else -> MaterialTheme.colorScheme.tertiary
 }
 
@@ -108,6 +110,8 @@ fun InvoicesScreen(vm: MainVm) {
     var error by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(false) }
     var open by remember { mutableStateOf<Int?>(null) }
+    var cleanup by remember { mutableStateOf(false) }
+    var notice by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(filter, limit, reload) {
         if (vm.prefs.serverUrl.isBlank() || vm.prefs.token.isBlank()) {
@@ -140,7 +144,7 @@ fun InvoicesScreen(vm: MainVm) {
                 }
             }) { Text("Fetch new") }
         }
-        val filters = listOf("open" to "Open", "matched" to "Matched", "failed" to "Problems")
+        val filters = listOf("open" to "Open", "matched" to "Matched", "ignored" to "Ignored", "failed" to "Problems")
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp)) {
             filters.forEachIndexed { i, (id, label) ->
                 SegmentedButton(
@@ -151,6 +155,10 @@ fun InvoicesScreen(vm: MainVm) {
         }
         if (loading && data == null) Box(Modifier.fillMaxWidth().padding(24.dp), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
         error?.let { Text(it, Modifier.padding(16.dp), color = MaterialTheme.colorScheme.error) }
+        notice?.let { Text(it, Modifier.padding(horizontal = 16.dp, vertical = 4.dp), color = MaterialTheme.colorScheme.primary) }
+        if (filter == "open" && (data?.items?.isNotEmpty() == true)) {
+            TextButton(onClick = { cleanup = true }, modifier = Modifier.padding(horizontal = 8.dp)) { Text("Clean up old ones\u2026") }
+        }
         val items = data?.items.orEmpty()
         LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
             if (data != null && items.isEmpty() && error == null) {
@@ -159,6 +167,7 @@ fun InvoicesScreen(vm: MainVm) {
                         when (filter) {
                             "open" -> "Nothing waits for a job."
                             "matched" -> "No matched invoices yet."
+                            "ignored" -> "Nothing has been ignored."
                             else -> "All invoices were read without problems."
                         },
                         Modifier.padding(16.dp), color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -171,6 +180,39 @@ fun InvoicesScreen(vm: MainVm) {
                 item { TextButton(onClick = { limit += 100 }, modifier = Modifier.padding(8.dp)) { Text("Show more (${total - items.size} left)") } }
             }
         }
+    }
+
+    if (cleanup) {
+        val today = LocalDate.now()
+        val options = listOf(
+            "Older than 1 month" to today.minusDays(30).toString(),
+            "Older than 3 months" to today.minusDays(90).toString(),
+            "All open ones" to today.plusDays(1).toString(),
+        )
+        AlertDialog(
+            onDismissRequest = { cleanup = false },
+            title = { Text("Clean up open invoices") },
+            text = {
+                Column {
+                    Text("Marks open invoices as \"not for any job\", for orders that are already invoiced or will never match. " +
+                        "Invoices with a job are never touched, and you can bring any back from the Ignored list.")
+                    options.forEach { (label, date) ->
+                        TextButton(onClick = {
+                            cleanup = false
+                            scope.launch {
+                                try {
+                                    val n = withContext(Dispatchers.IO) { InvoiceClient.ignoreBefore(vm.prefs, date) }
+                                    notice = if (n == 1) "1 invoice ignored" else "$n invoices ignored"
+                                    reload++
+                                } catch (e: Exception) { error = e.message ?: e.javaClass.simpleName }
+                            }
+                        }) { Text(label) }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = { TextButton(onClick = { cleanup = false }) { Text("Cancel") } },
+        )
     }
 
     open?.let { id ->
@@ -304,7 +346,14 @@ fun InvoiceDetailScreen(vm: MainVm, extId: Int, onBack: () -> Unit) {
                                 }
                             }
                             Row(Modifier.padding(top = 4.dp)) {
-                                TextButton(onClick = { picking = o }) { Text("Choose job for the whole order") }
+                                TextButton(onClick = { picking = o }) { Text("Choose job") }
+                                if (o.state == "ignored") {
+                                    TextButton(onClick = {
+                                        change { InvoiceClient.clearLines(vm.prefs, extId, o.lines.filter { it.method == "manual" }.map { it.key }) }
+                                    }) { Text("Put back in Open") }
+                                } else if (o.state != "matched") {
+                                    TextButton(onClick = { change { InvoiceClient.assignOrder(vm.prefs, extId, o.idx, "") } }) { Text("Not for any job") }
+                                }
                             }
                         }
                     }

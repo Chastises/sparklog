@@ -172,7 +172,9 @@ def invoice_view(db, inv, jobs, customers):
                           "description": l["description"], "qty": l["qty"], "unit": l["unit"], "unitPrice": l["unit_price"],
                           "discount": l["discount"], "netOre": l["net_ore"], "kind": l["kind"], "method": method,
                           "alloc": entries, "unallocatedOre": l["net_ore"] - done})
-        if lines and all(x["unallocatedOre"] == 0 for x in lines):
+        if lines and all(x["unallocatedOre"] == 0 and x["alloc"] and all(a["jobId"] == "" for a in x["alloc"]) for x in lines):
+            state = "ignored"  # decided: not a cost of any job (already invoiced, private, not needed)
+        elif lines and all(x["unallocatedOre"] == 0 for x in lines):
             state = "matched"
         elif any(x["alloc"] for x in lines):
             state = "partial"
@@ -187,13 +189,13 @@ def invoice_view(db, inv, jobs, customers):
 
 
 def list_invoices(db, jobs, customers, state="open", limit=30, offset=0, ext_id=None):
-    """state: 'open' (needs a decision), 'matched', 'failed' (could not be read properly) or 'all'."""
+    """state: 'open' (needs a decision), 'matched', 'ignored' (decided: no job), 'failed' (could not be read properly) or 'all'."""
     where, args = ["document_type IN ('invoice','credit','unknown')", "parse_status IN ('ok','mismatch','no_totals','no_lines')"], []
     if ext_id is not None:
         where, args = ["ext_id = ?"], [ext_id]
     rows = db.execute(f"SELECT * FROM ext_invoices WHERE source='belb' AND {' AND '.join(where)} "
                       "ORDER BY COALESCE(invoice_date, '') DESC, ext_id DESC", args).fetchall()
-    counts = {"matched": 0, "partial": 0, "suggested": 0, "unmatched": 0, "failed": 0}
+    counts = {"matched": 0, "partial": 0, "suggested": 0, "unmatched": 0, "ignored": 0, "failed": 0}
     views = []
     for r in rows:
         if r["parse_status"] != "ok":
@@ -202,15 +204,15 @@ def list_invoices(db, jobs, customers, state="open", limit=30, offset=0, ext_id=
         if not v["orders"]:
             continue
         states = {o["state"] for o in v["orders"]}
-        worst = next(s for s in ("unmatched", "suggested", "partial", "matched") if s in states)
+        worst = next(s for s in ("unmatched", "suggested", "partial", "matched", "ignored") if s in states)
         v["state"] = worst
         counts[worst] += 1
         views.append(v)
     if ext_id is None:
         if state == "open":
-            views = [v for v in views if v["state"] != "matched"]
-        elif state == "matched":
-            views = [v for v in views if v["state"] == "matched"]
+            views = [v for v in views if v["state"] not in ("matched", "ignored")]
+        elif state in ("matched", "ignored"):
+            views = [v for v in views if v["state"] == state]
         elif state == "failed":
             views = [v for v in views if v["parseStatus"] != "ok"]
     return {"counts": counts, "total": len(views), "items": views[offset:offset + limit]}
@@ -294,3 +296,23 @@ def assign(db, jobs, ext_id, entries=None, order_idx=None, job_id=None, clear_ke
         for k in clear_keys or []:
             db.execute("DELETE FROM ext_alloc WHERE source='belb' AND ext_id=? AND line_key=?", (ext_id, k))
     return {"ok": True, "lines": len(per_line) + len(clear_keys or [])}
+
+
+def ignore_open_before(db, jobs, customers, before, now=None):
+    """Clean-up for old orders nobody will ever match: every order that still has no job and is dated before
+    `before` (yyyy-mm-dd) is marked 'not for any job'. Orders with a job, a partial choice or no date are left alone,
+    and everything stays reversible (the Ignored list). Returns how many invoices changed."""
+    if not re.fullmatch(r"\d{4}-\d\d-\d\d", before or ""):
+        raise AssignError("give the date as yyyy-mm-dd")
+    changed = 0
+    for r in db.execute("SELECT * FROM ext_invoices WHERE source='belb' AND invoice_date IS NOT NULL AND invoice_date != '' "
+                        "AND invoice_date < ? AND document_type IN ('invoice','credit','unknown') "
+                        "AND parse_status IN ('ok','mismatch','no_totals')", (before,)).fetchall():
+        v = invoice_view(db, r, jobs, customers)
+        hit = False
+        for o in v["orders"]:
+            if o["state"] in ("unmatched", "suggested"):
+                assign(db, jobs, r["ext_id"], order_idx=o["idx"], job_id="", now=now)
+                hit = True
+        changed += hit
+    return changed

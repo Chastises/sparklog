@@ -124,6 +124,31 @@ def unit():
     gone = [j for j in JOBS if j["id"] != "j3"]
     v = matching.list_invoices(db, gone, CUSTOMERS, state="all", ext_id=2)["items"][0]
     assert v["orders"][0]["lines"][0]["alloc"][0]["jobNo"] == 1002
+
+    # ---- clean-up: ignore one order, undo it, and ignore everything open before a date
+    import sqlite3
+    db2 = bokforing.open_db(":memory:")
+    matching.open_db(db2)
+    build(db2)
+    matching.assign(db2, JOBS, 3, order_idx=1, job_id="")
+    r = matching.list_invoices(db2, JOBS, CUSTOMERS, state="all")
+    assert {v["extId"]: v["state"] for v in r["items"]}[3] == "ignored" and r["counts"]["ignored"] == 1
+    assert [v["extId"] for v in matching.list_invoices(db2, JOBS, CUSTOMERS, state="ignored")["items"]] == [3]
+    assert 3 not in [v["extId"] for v in matching.list_invoices(db2, JOBS, CUSTOMERS, state="open")["items"]]
+    assert 3 not in [v["extId"] for v in matching.list_invoices(db2, JOBS, CUSTOMERS, state="matched")["items"]]
+    key3 = r["items"][0]["orders"][0]["lines"][0]["key"] if r["items"][0]["extId"] == 3 else [v for v in r["items"] if v["extId"] == 3][0]["orders"][0]["lines"][0]["key"]
+    matching.assign(db2, JOBS, 3, clear_keys=[key3])
+    assert [v for v in matching.list_invoices(db2, JOBS, CUSTOMERS, state="all")["items"] if v["extId"] == 3][0]["state"] == "unmatched"
+    # invoices 2 (2026-02-02, suggested) and 3 (2026-02-03, unmatched) are open; 1 is matched automatically and stays
+    assert matching.ignore_open_before(db2, JOBS, CUSTOMERS, "2026-02-03") == 1  # only invoice 2 is older than the 3rd
+    st = {v["extId"]: v["state"] for v in matching.list_invoices(db2, JOBS, CUSTOMERS, state="all")["items"]}
+    assert st == {1: "matched", 2: "ignored", 3: "unmatched"}, st
+    assert matching.ignore_open_before(db2, JOBS, CUSTOMERS, "2027-01-01") == 1
+    try:
+        matching.ignore_open_before(db2, JOBS, CUSTOMERS, "yesterday"); raise AssertionError("expected an error")
+    except matching.AssignError:
+        pass
+    assert {v["extId"]: v["state"] for v in matching.list_invoices(db2, JOBS, CUSTOMERS, state="all")["items"]}[1] == "matched"
     print("ok unit tests")
 
 

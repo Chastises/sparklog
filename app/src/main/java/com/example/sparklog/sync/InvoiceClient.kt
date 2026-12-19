@@ -149,6 +149,16 @@ object InvoiceClient {
     fun clearLine(prefs: Prefs, extId: Int, lineKey: String) =
         post(prefs, "/invoices/assign", JSONObject().put("extId", extId).put("clear", JSONArray().put(lineKey)))
 
+    /** Forget the manual choices for several lines at once (an ignored order goes back to Open). */
+    fun clearLines(prefs: Prefs, extId: Int, lineKeys: List<String>) =
+        post(prefs, "/invoices/assign", JSONObject().put("extId", extId).put("clear", JSONArray(lineKeys)))
+
+    /** Marks every open order dated before [date] (yyyy-MM-dd) as "not for any job". Returns how many invoices changed. */
+    fun ignoreBefore(prefs: Prefs, date: String): Int {
+        val body = JSONObject().put("ignoreBefore", date).toString().toRequestBody(json)
+        return JSONObject(exec(request(prefs, "/invoices/assign").post(body).build())).optInt("invoices")
+    }
+
     /** Ask the server to fetch new invoices from the accounting system now. */
     fun syncNow(prefs: Prefs) = post(prefs, "/invoices/sync", JSONObject())
 
