@@ -14,6 +14,7 @@ Settings (environment):
 Run by hand (see `sparklog-invoices`):
   python3 bokforing.py check              test the connection, count documents by supplier and type
   python3 bokforing.py sync               run one sync into the local mirror
+  python3 bokforing.py show ID            print one document's stored text
   python3 bokforing.py parse-report [N] [--lines]   how well the parsers read the mirrored invoices (counts, no text)
   python3 bokforing.py sample FILE [N]    write the text of one invoice per supplier (max N) to FILE
 
@@ -196,6 +197,7 @@ CREATE TABLE IF NOT EXISTS ext_lines (
     discount TEXT,
     net_ore INTEGER NOT NULL,
     raw TEXT,
+    kind TEXT NOT NULL DEFAULT 'item',
     PRIMARY KEY (source, ext_id, order_idx, line_no)
 );
 CREATE TABLE IF NOT EXISTS ext_sync_state (key TEXT PRIMARY KEY, value TEXT);
@@ -218,6 +220,8 @@ def open_db(path):
     for col, typ in PARSE_COLUMNS:  # added after the first release
         if col not in have:
             db.execute(f"ALTER TABLE ext_invoices ADD COLUMN {col} {typ}")
+    if "kind" not in {r["name"] for r in db.execute("PRAGMA table_info(ext_lines)")}:
+        db.execute("ALTER TABLE ext_lines ADD COLUMN kind TEXT NOT NULL DEFAULT 'item'")
     return db
 
 
@@ -240,9 +244,9 @@ def parse_pending(db, now=None, force=False):
                         json.dumps(o.get("job_candidates", [])), o["order_net_ore"], o["extra_ore"]))
             for l in o["lines"]:
                 db.execute("INSERT INTO ext_lines (ext_id, order_idx, line_no, article, e_number, description, qty, unit, "
-                           "unit_price, discount, net_ore, raw) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                           "unit_price, discount, net_ore, raw, kind) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                            (r["ext_id"], oi, l["line_no"], l["article"], l["e_number"], l["description"], l["qty"],
-                            l["unit"], l["unit_price"], l["discount"], l["net_ore"], l["raw"]))
+                            l["unit"], l["unit_price"], l["discount"], l["net_ore"], l["raw"], l["kind"]))
         db.execute("UPDATE ext_invoices SET parse_status=?, parse_version=?, parse_supplier=?, parse_warnings=?, "
                    "parsed_at_ts=?, net_ore=?, vat_ore=?, lines_net_ore=? WHERE source='belb' AND ext_id=?",
                    (doc["status"], supplier_parse.PARSE_VERSION, doc["supplier"], json.dumps(doc["warnings"][:20]), now,
@@ -257,6 +261,23 @@ def fingerprint(text):
         if line.strip():
             return re.sub(r"\d+", "#", re.sub(r"\s+", " ", line.strip()))[:50]
     return "(empty)"
+
+
+def company_names(db, cond, top=15):
+    """Company-like names (ending in AB, HB, KB...) most often found in the matching documents. Names that appear in
+    most of ALL documents are the business's own and are left out."""
+    rx = re.compile(r"\b([A-ZÅÄÖ][\wÅÄÖåäö&.\-]*(?: [A-ZÅÄÖ0-9][\wÅÄÖåäö&.\-]*){0,3}) (?:AB|HB|KB|Aktiebolag)\b")
+    total = db.execute("SELECT COUNT(*) FROM ext_invoices WHERE text IS NOT NULL").fetchone()[0] or 1
+    overall, here = {}, {}
+    sel = {r["ext_id"] for r in db.execute(f"SELECT ext_id FROM ext_invoices WHERE {cond}")}
+    for r in db.execute("SELECT ext_id, text FROM ext_invoices WHERE text IS NOT NULL"):
+        found = {m.group(1).upper() for m in rx.finditer(r["text"])}
+        for f in found:
+            overall[f] = overall.get(f, 0) + 1
+            if r["ext_id"] in sel:
+                here[f] = here.get(f, 0) + 1
+    rows = [(f, n) for f, n in here.items() if overall[f] < 0.4 * total]
+    return [(k, n) for k, n in sorted(rows, key=lambda kv: -kv[1])[:top]]
 
 
 def parse_report(db, failures=0, with_lines=False):
@@ -294,6 +315,12 @@ def parse_report(db, failures=0, with_lines=False):
         if kinds:
             out.append(f"\n{label} (first line, numbers masked):")
             out += [f"  {n:4d}  {k}" for k, n in sorted(kinds.items(), key=lambda kv: -kv[1])[:12]]
+    cond = ("parse_status = 'skipped_supplier' AND COALESCE(parse_supplier, supplier) IS NULL "
+            "AND document_type IN ('invoice', 'unknown')")
+    names = company_names(db, cond)
+    if names:
+        out.append("\nCompany names in those documents (in how many):")
+        out += [f"  {n:4d}  {k}" for k, n in names]
     if failures:
         out.append("\nProblem documents (id, supplier, status, warnings):")
         for r in db.execute("SELECT ext_id, COALESCE(parse_supplier, supplier) AS sup, parse_status AS st, parse_warnings AS w "
@@ -468,6 +495,16 @@ def main(argv):
         summary = sync_once(db, client)
         print(json.dumps(summary, indent=2))
         return 1 if summary["error"] else 0
+    if cmd == "show":  # print one document's stored text, to look at a layout (it contains invoice details)
+        db = open_db(_db_path())
+        row = db.execute("SELECT supplier, document_type, text FROM ext_invoices WHERE ext_id = ?",
+                         (int(argv[2]) if len(argv) > 2 and argv[2].isdigit() else -1,)).fetchone()
+        if not row:
+            print("No such document (use: show ID).")
+            return 1
+        print(f"# {row['supplier']} | {row['document_type']}")
+        print(row["text"])
+        return 0
     if cmd == "parse-report":
         db = open_db(_db_path())
         n = parse_pending(db, force=True)

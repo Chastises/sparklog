@@ -125,10 +125,11 @@ def main():
     assert o2["lines"][0]["description"] == "TESTPRODUKT JORDF ELEKTRISK ENHET"  # description continues
     assert o2["lines"][0]["discount"] is None
 
-    # freight on an order: kept as an extra amount, not forced onto a line
+    # freight on an order: its own line of kind 'charge', not hidden in a product line
     d = sp.parse_document("Elektroskandia", "invoice",
                           es_doc("               400,00                          50,00                                                   450,00"))
-    assert d["orders"][1]["extra_ore"] == 5000 and d["orders"][1]["order_net_ore"] == 45000
+    ch = [l for l in d["orders"][1]["lines"] if l["kind"] == "charge"]
+    assert len(ch) == 1 and ch[0]["net_ore"] == 5000 and d["orders"][1]["order_net_ore"] == 45000
     assert d["status"] == "mismatch"  # the invoice net (1000) no longer equals lines + extra (1050): visible, not hidden
 
     # a missing line shows up as a mismatch
@@ -213,3 +214,16 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+def test_net_price_and_charge_lines():
+    """NTO / NETTO (net price, no discount), letter E-numbers, spaced thousands and freight rows (synthetic)."""
+    m = sp.ES_LINE.match("1 E MI 000 01       TESTPRODUKT EN                    195,00 NTO                        195,00")
+    assert m and m["rab"] == "NTO" and m["art"] == "E MI 000 01"
+    m = sp.AH_LINE.match("1  1234567                  260101               1.00   ST         1 175.00 NETTO              1 175.00")
+    assert m and m["rab"] == "NETTO" and m["price"] == "1 175.00"
+    m = sp.MB_CHARGE.match("Frakt.........................                                                      99,00")
+    assert m and m["label"] == "Frakt"
+    print("ok test_net_price_and_charge_lines")
+
+
+test_net_price_and_charge_lines()

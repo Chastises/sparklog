@@ -11,7 +11,7 @@ totals so any difference stays visible.
 import re
 from decimal import Decimal, ROUND_HALF_UP
 
-PARSE_VERSION = 1
+PARSE_VERSION = 2
 
 SUPPLIERS = ("Elektroskandia", "Malmbergs", "Ahlsell", "Hornbach")
 # only these document types may produce material costs; "unknown" only when the text itself says invoice
@@ -100,6 +100,7 @@ def make_line(order, **kw):
     kw.setdefault("unit", None)
     kw.setdefault("unit_price", None)
     kw.setdefault("discount", None)
+    kw.setdefault("kind", "item")  # "charge" = freight and similar, not a product
     kw["line_no"] = len(order["lines"]) + 1
     order["lines"].append(kw)
     return kw
@@ -139,9 +140,10 @@ def blank_doc():
 
 # ---------------------------------------------------------------- Elektroskandia (Sonepar)
 
+ES_ENUM = r"E\s[0-9A-Z]{2}\s\d{3}\s\d{2}"  # E-number, e.g. "E 20 442 14" or "E MI 049 43"
 ES_LINE = re.compile(
-    r"^\s*(?P<qty>-?\d+(?:,\d+)?)\s+(?P<art>E\s\d{2}\s\d{3}\s\d{2}|\S+)\s+(?P<desc>.+?)\s+"
-    r"(?P<price>" + EU_AMOUNT + r")(?:\s+(?P<rab>-?\d+(?:[.,]\d+)?))?\s+(?P<amt>" + EU_AMOUNT + r")\s*$")
+    r"^\s*(?P<qty>-?\d+(?:,\d+)?)\s+(?P<art>" + ES_ENUM + r"|\S+)\s+(?P<desc>.+?)\s+"
+    r"(?P<price>" + EU_AMOUNT + r")(?:\s+(?P<rab>NTO|-?\d+(?:[.,]\d+)?))?\s+(?P<amt>" + EU_AMOUNT + r")\s*$")
 
 
 def parse_elektroskandia(text):
@@ -186,6 +188,7 @@ def parse_elektroskandia(text):
                 order["warnings"].append("reference line has one value; it may be the handler, not the reference")
         start = find_line(lines, r"Antal\s+Artikelnr\s+Benämning")
         if start is None:
+            order["warnings"].append("no line table found on a specification page")
             continue
         prev = None
         for raw in lines[start + 1:]:
@@ -196,9 +199,9 @@ def parse_elektroskandia(text):
             mm = ES_LINE.match(raw)
             if mm:
                 art = mm.group("art")
-                e_num = re.sub(r"\s", "", art)[1:] if re.fullmatch(r"E\s\d{2}\s\d{3}\s\d{2}", art) else None
+                e_num = re.sub(r"\s", "", art)[1:] if re.fullmatch(ES_ENUM, art) else None
                 price = num_eu(mm.group("price"))
-                rab = Decimal(mm.group("rab").replace(",", ".")) if mm.group("rab") else None
+                rab = Decimal(mm.group("rab").replace(",", ".")) if mm.group("rab") and mm.group("rab") != "NTO" else None  # NTO = net price
                 prev = make_line(order, article=re.sub(r"\s", "", art), e_number=e_num, description=mm.group("desc").strip(),
                                  qty=fmt(num_eu(mm.group("qty"))), unit_price=fmt(price),
                                  discount=fmt(rab) if rab is not None else None, net_ore=ore(num_eu(mm.group("amt"))),
@@ -213,8 +216,10 @@ def parse_elektroskandia(text):
             nums = re.findall(EU_AMOUNT, vals or "")
             if nums:
                 order["order_net_ore"] = ore(num_eu(nums[-1]))
-                if len(nums) > 2:  # freight, packaging or distribution charge present: keep it, allocate by hand
-                    order["extra_ore"] = order["order_net_ore"] - sum(l["net_ore"] for l in order["lines"])
+                diff = order["order_net_ore"] - sum(l["net_ore"] for l in order["lines"])
+                if len(nums) > 2 and diff:  # freight, packaging or distribution charge: its own line, allocated by hand
+                    make_line(order, article=None, description="Freight, packaging or distribution charge", qty="1",
+                              net_ore=diff, raw=vals.strip(), kind="charge")
     if m:
         doc["invoice_number"] = m.group(1)
     return doc
@@ -225,6 +230,9 @@ def parse_elektroskandia(text):
 MB_LINE = re.compile(
     r"^\s*(?P<row>\d+)\s+(?P<art>\S+)\s+(?:(?P<note>\d+)\s+)?(?P<date>\d\d-\d\d-\d\d)\s+(?P<qty>-?\d+(?:,\d+)?)\s+"
     r"(?P<unit>[A-ZÅÄÖ]{1,4})\s+(?P<price>" + EU_AMOUNT + r")(?:\s+(?P<rab>%|-?\d+(?:,\d+)?\s*%?))?\s+(?P<amt>" + EU_AMOUNT + r")\s*$")
+
+
+MB_CHARGE = re.compile(r"^\s*(?P<label>[A-Za-zÅÄÖåäö][A-Za-zÅÄÖåäö .\-/]*?)\.{2,}\s+(?P<amt>" + EU_AMOUNT + r")\s*$")
 
 
 def yymmdd_dashed(s):
@@ -267,6 +275,8 @@ def parse_malmbergs(text):
             add_ref(order, "Godsmärke", segs[1])
     start = find_line(lines, r"Rad\s+Artikel\s+Följesedel")
     prev = None
+    if start is None:
+        order["warnings"].append("no line table found")
     if start is not None:
         for raw in lines[start + 1:]:
             if re.search(r"Ordertotal", raw):
@@ -275,6 +285,12 @@ def parse_malmbergs(text):
                     order["order_net_ore"] = ore(num_eu(nums[-1]))
                 break
             if not raw.strip() or re.match(r"\s*Pris\s*$", raw):
+                continue
+            cm = MB_CHARGE.match(raw)
+            if cm:  # "Frakt......   99,00"
+                make_line(order, article=None, description=cm.group("label").strip(" ."), qty="1",
+                          net_ore=ore(num_eu(cm.group("amt"))), raw=raw.strip(), kind="charge")
+                prev = None
                 continue
             mm = MB_LINE.match(raw)
             if mm:
@@ -303,9 +319,10 @@ def parse_malmbergs(text):
 
 # ---------------------------------------------------------------- Ahlsell
 
+AH_NUM = r"-?\d{1,3}(?:[ ,]\d{3})*\.\d{2}|-?\d+\.\d{2}"  # 1 175.00 / 137.00
 AH_LINE = re.compile(
     r"^\s*(?P<pos>\d+)\s+(?P<art>\S+)\s+(?P<date>\d{6})\s+(?P<qty>-?[\d.,]+)\s+(?P<unit>[A-ZÅÄÖa-zåäö]{1,4})\s+"
-    r"(?P<price>-?[\d.,]+)(?:\s+(?P<rab>-?[\d.,]+\s*%))?\s+(?P<amt>-?[\d.,]+)\s*$")
+    r"(?P<price>" + AH_NUM + r")(?:\s+(?P<rab>-?[\d.,]+\s*%|NETTO))?\s+(?P<amt>" + AH_NUM + r")\s*$")
 
 
 def parse_ahlsell(text):
@@ -336,6 +353,8 @@ def parse_ahlsell(text):
                 add_ref(order, "Objektnummer", rest[1])
     start = find_line(lines, r"Pos\s+Beskrivning")
     prev = None
+    if start is None:
+        order["warnings"].append("no line table found")
     if start is not None:
         for k in range(start + 2, len(lines)):
             raw = lines[k]
@@ -346,23 +365,28 @@ def parse_ahlsell(text):
             mm = AH_LINE.match(raw)
             if mm:
                 rab = mm.group("rab")
-                rabd = abs(num_dot(rab)) if rab else None  # printed as -82.5%
+                rabd = abs(num_dot(rab)) if rab and rab != "NETTO" else None  # printed as -82.5%; NETTO = net price
                 prev = make_line(order, article=mm.group("art"), description="", qty=fmt(num_dot(mm.group("qty"))),
                                  unit=mm.group("unit"), unit_price=fmt(num_dot(mm.group("price"))),
                                  discount=fmt(rabd) if rabd is not None else None,
                                  net_ore=ore(num_dot(mm.group("amt"))), raw=raw.strip())
             elif prev is not None and not prev["description"]:
                 prev["description"] = segments(raw)[0]  # the rest of the row is the not-yet-delivered quantity
-            elif re.match(r"\s*\(\*\d+\)", raw) or prev is not None:
+            elif re.match(r"\s*\(\*\d+\)", raw):
                 continue
+            elif prev is not None and not re.search(r"[.,]\d{2}\s*$", raw):
+                prev["description"] = (prev["description"] + " " + raw.strip())[:200]  # description runs over more lines
             else:
+                # an amount we cannot place (freight, fee, credit...): never swallowed, reported instead
                 order["warnings"].append("unreadable line: " + raw.strip()[:140])
     i = find_line(lines, r"Belopp exkl moms\s+Momsbelopp")
     if i is not None:
         _, vals = nonblank_after(lines, i)
-        nums = re.findall(r"-?\d[\d,]*\.\d{2}", vals or "")
+        nums = re.findall(r"-?\d[\d,]*\.\d{2}", re.sub(r"(\d) (\d{3}\.)", r"\1\2", vals or ""))
         if len(nums) >= 2:
             doc["net_ore"], doc["vat_ore"] = ore(num_dot(nums[-2])), ore(num_dot(nums[-1]))
+    if doc["net_ore"] is None:
+        doc["warnings"].append("no totals found")
     return doc
 
 
@@ -405,6 +429,8 @@ def parse_hornbach(text):
                              net_ore=ore(num_eu(mm.group("amt"))), raw=raw.strip())
         elif prev is not None and raw.strip() and raw.startswith(" ") and not re.search(EU_AMOUNT + r"\s*$", raw):
             prev["description"] += " " + raw.strip()
+    if not any(o["lines"] for o in doc["orders"]):
+        doc["warnings"].append("no receipt sections or lines found")
     m = re.search(r"Fakturabelopp\s+(" + EU_AMOUNT + r")\s+--\s+(" + EU_AMOUNT + r")", text)
     if m:
         doc["net_ore"], doc["vat_ore"] = ore(num_eu(m.group(1))), ore(num_eu(m.group(2)))
