@@ -360,3 +360,21 @@ def apply_auto_archive(db, jobs, customers, today=None):
     import datetime
     base = datetime.date.fromisoformat(today) if today else datetime.date.today()
     return ignore_open_before(db, jobs, customers, (base - datetime.timedelta(days=days)).isoformat())
+
+
+def jobs_summary(db, jobs, customers):
+    """For the job list: per job, how many invoice lines are allocated to it, their total, and the line keys
+    ('extId:lineKey') so the app can tell which ones are not yet in the job's materials."""
+    out = {}
+    for r in db.execute("SELECT * FROM ext_invoices WHERE source='belb' AND parse_status IN ('ok','mismatch','no_totals') "
+                        "AND document_type IN ('invoice','credit','unknown')").fetchall():
+        v = invoice_view(db, r, jobs, customers)
+        for o in v["orders"]:
+            for l in o["lines"]:
+                for a in l["alloc"]:
+                    if a["jobId"]:
+                        e = out.setdefault(a["jobId"], {"lines": 0, "totalOre": 0, "keys": []})
+                        e["lines"] += 1
+                        e["totalOre"] += a["netOre"]
+                        e["keys"].append(f"{v['extId']}:{l['key']}")
+    return out

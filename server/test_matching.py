@@ -182,6 +182,14 @@ def unit():
     assert matching.list_invoices(db4, JOBS, CUSTOMERS, state="all", since=0)["new"] == {"open": 0, "matched": 0}  # no baseline
     matching.assign(db4, JOBS, 3, order_idx=1, job_id="")  # archived ones are never "new work"
     assert matching.list_invoices(db4, JOBS, CUSTOMERS, state="all", since=150)["new"] == {"open": 1, "matched": 0}
+    # ---- per-job summary for the job list
+    db5 = bokforing.open_db(":memory:")
+    matching.open_db(db5)
+    build(db5)
+    sm = matching.jobs_summary(db5, JOBS, CUSTOMERS)
+    assert sm["j2"]["lines"] == 2 and sm["j2"]["totalOre"] == 15000 and len(sm["j2"]["keys"]) == 2 and "j1" not in sm
+    matching.assign(db5, JOBS, 3, order_idx=1, job_id="")  # "no job" is not a job
+    assert set(matching.jobs_summary(db5, JOBS, CUSTOMERS)) == {"j2"}
     print("ok unit tests")
 
 
@@ -226,6 +234,7 @@ def http():
         assert out["total"] == 3 and out["counts"]["matched"] == 1, out["counts"]  # the job numbered 1002 makes invoice 1 an exact match
         assert call("POST", "/invoices/assign", {"extId": 3, "orderIdx": 1, "jobId": "j2"})["ok"]
         assert call("GET", "/invoices/job?jobId=j2")["totalOre"] == 15000 - 3000
+        assert call("GET", "/invoices/jobs")["jobs"]["j2"]["lines"] == 3
         try:
             call("POST", "/invoices/assign", {"extId": 3, "orderIdx": 1, "jobId": "nope"}); raise AssertionError("expected 400")
         except urllib.error.HTTPError as e:

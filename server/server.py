@@ -249,6 +249,9 @@ class Handler(BaseHTTPRequestHandler):
                     q=qs.get("q", [""])[0][:80], since=num("since", 0, 0, 2**62))
                 out["archiveDays"] = matching.archive_days(db)
                 return self._send(200, out)
+            if path == "/invoices/jobs":
+                jobs, customers = self._jobs_customers()
+                return self._send(200, {"jobs": matching.jobs_summary(db, jobs, customers)})
             if path == "/invoices/job":
                 jobs, customers = self._jobs_customers()
                 return self._send(200, matching.job_costs(db, qs.get("jobId", [""])[0], jobs, customers))
@@ -307,7 +310,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         url = urllib.parse.urlparse(self.path)
-        if url.path in ("/invoices/list", "/invoices/job", "/invoices/pdf"):
+        if url.path in ("/invoices/list", "/invoices/job", "/invoices/jobs", "/invoices/pdf"):
             return self._invoices_get(url.path, urllib.parse.parse_qs(url.query))
         if url.path == "/health":
             return self._send(200, {"ok": True, "api": API_VERSION})

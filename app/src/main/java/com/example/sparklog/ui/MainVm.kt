@@ -13,6 +13,7 @@ import com.example.sparklog.data.Note
 import com.example.sparklog.todo.TodoScheduler
 import com.example.sparklog.data.Trip
 import com.example.sparklog.data.WorkEntry
+import com.example.sparklog.sync.InvJobSummary
 import com.example.sparklog.sync.InvoiceClient
 import com.example.sparklog.sync.ServerReset
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -53,12 +54,16 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
     /** Supplier invoices that arrived since the Invoices screen was last open (shown as a badge). */
     val invoiceNew = MutableStateFlow(0)
 
+    /** Invoice lines allocated to each job (job id to summary), for the job list. */
+    val invoiceJobs = MutableStateFlow<Map<String, InvJobSummary>>(emptyMap())
+
     fun refreshInvoiceBadge() {
         viewModelScope.launch(Dispatchers.IO) {
             if (prefs.serverUrl.isBlank() || prefs.token.isBlank()) { invoiceNew.value = 0; return@launch }
             try {
                 val r = InvoiceClient.list(prefs, "open", 1, since = prefs.invoicesSeen)
                 invoiceNew.value = r.newOpen + r.newMatched
+                invoiceJobs.value = InvoiceClient.jobsSummary(prefs)
             } catch (e: Exception) { /* offline or old server: keep what we had */ }
         }
     }

@@ -38,6 +38,8 @@ data class InvJobLine(
     val article: String, val eNumber: String, val description: String, val qty: String, val unit: String, val unitPrice: String,
     val kind: String, val netOre: Long, val method: String,
 )
+/** Per job, for the job list: allocated invoice lines, their total, and "extId:lineKey" for each. */
+data class InvJobSummary(val lines: Int, val totalOre: Long, val keys: List<String>)
 data class InvJobCosts(val totalOre: Long, val lines: List<InvJobLine>)
 
 /** Talks to the SparkLog server's invoice endpoints. The server in turn only reads the accounting system. */
@@ -120,6 +122,15 @@ object InvoiceClient {
         val items = o.getJSONArray("items")
         return InvList(c.keys().asSequence().associateWith { c.optInt(it) }, o.optInt("total"), (0 until items.length()).map { invoice(items.getJSONObject(it)) }, o.optInt("archiveDays"),
             o.optJSONObject("new")?.optInt("open") ?: 0, o.optJSONObject("new")?.optInt("matched") ?: 0, o.optLong("latestSeen"))
+    }
+
+    fun jobsSummary(prefs: Prefs): Map<String, InvJobSummary> {
+        val o = JSONObject(exec(request(prefs, "/invoices/jobs").get().build())).getJSONObject("jobs")
+        return o.keys().asSequence().associateWith { id ->
+            val e = o.getJSONObject(id)
+            val k = e.getJSONArray("keys")
+            InvJobSummary(e.optInt("lines"), e.optLong("totalOre"), (0 until k.length()).map { k.getString(it) })
+        }
     }
 
     fun jobCosts(prefs: Prefs, jobId: String): InvJobCosts {

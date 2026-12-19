@@ -1100,6 +1100,9 @@ fun JobsScreen(vm: MainVm, onOpenJob: (String) -> Unit) {
     val customers by vm.customers.collectAsState()
     val work by vm.allWork.collectAsState()
     val materials by vm.allMaterials.collectAsState()
+    val invoiceJobs by vm.invoiceJobs.collectAsState()
+    LaunchedEffect(Unit) { vm.refreshInvoiceBadge() } // brings the invoice lines per job up to date
+    val addedFromInvoices = remember(materials) { materials.filter { !it.deleted && it.source.startsWith("inv:") }.map { it.source }.toSet() }
     var showFinished by rememberSaveable { mutableStateOf(false) }
     var dialog by remember { mutableStateOf<Any?>(null) }
 
@@ -1113,12 +1116,17 @@ fun JobsScreen(vm: MainVm, onOpenJob: (String) -> Unit) {
     fun row(j: Job) {
         val cost = costByJob[j.id] ?: 0.0
         val customerName = custNames[j.customerId].orEmpty()
+        val inv = invoiceJobs[j.id]
+        val notAdded = inv?.keys?.count { "inv:$it:${j.id}" !in addedFromInvoices } ?: 0
         ItemCard(
             overline = "${jobNo(j.number)}",
             title = j.title.ifBlank { customerName.ifBlank { "Job" } },
             lines = listOfNotNull(
                 customerName.takeIf { it.isNotBlank() && j.title.isNotBlank() },
                 if (cost > 0) "Materials ${money(cost)} kr" else null,
+                if (inv != null && inv.lines > 0) {
+                    "Supplier invoices ${money(inv.totalOre / 100.0)} kr" + if (notAdded > 0) " \u00b7 $notAdded to add to materials" else ""
+                } else null,
             ),
             value = "${fmt(hoursByJob[j.id] ?: 0.0)} h",
             onClick = { onOpenJob(j.id) },
