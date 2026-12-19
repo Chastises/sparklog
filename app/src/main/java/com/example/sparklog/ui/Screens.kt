@@ -641,8 +641,6 @@ fun DayScreen(vm: MainVm, date: LocalDate, onBack: () -> Unit) {
         },
     ) { padding ->
         Column(Modifier.padding(padding).verticalScroll(rememberScrollState()).padding(bottom = 24.dp)) {
-            JobInvoiceCard(vm, job)
-
             SectionHeader("Work", "${fmt(work.sumOf { it.hours })} h") { dialog = "newWork" }
             work.forEach { w ->
                 ListItem(
@@ -1299,6 +1297,8 @@ fun JobDetailScreen(vm: MainVm, jobId: String, onBack: () -> Unit, onOpenMateria
                     }
                 }
             }
+
+            JobInvoiceCard(vm, job)
 
             SectionHeader("Work", "${fmt(work.sumOf { it.hours })} h") { dialog = "newWork" }
             work.forEach { w ->
