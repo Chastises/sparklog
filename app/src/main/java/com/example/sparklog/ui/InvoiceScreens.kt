@@ -126,7 +126,10 @@ fun InvoicesScreen(vm: MainVm) {
     var settings by remember { mutableStateOf(false) }
 
     androidx.compose.runtime.DisposableEffect(Unit) {
-        onDispose { if (latest[0] > 0) vm.prefs.invoicesSeen = latest[0] } // everything shown so far has been seen
+        onDispose {
+            if (latest[0] > 0) vm.prefs.invoicesSeen = latest[0] // everything shown so far has been seen
+            vm.refreshInvoiceBadge()
+        }
     }
 
     LaunchedEffect(mode, limit, reload, query) {

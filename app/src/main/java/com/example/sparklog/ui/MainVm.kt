@@ -13,7 +13,9 @@ import com.example.sparklog.data.Note
 import com.example.sparklog.todo.TodoScheduler
 import com.example.sparklog.data.Trip
 import com.example.sparklog.data.WorkEntry
+import com.example.sparklog.sync.InvoiceClient
 import com.example.sparklog.sync.ServerReset
+import kotlinx.coroutines.flow.MutableStateFlow
 import com.example.sparklog.sync.SyncWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharingStarted
@@ -47,6 +49,19 @@ class MainVm(private val app: Application) : AndroidViewModel(app) {
 
     fun save(n: Note) = launchSync { db.notes().upsert(n.copy(updatedAt = now())) }
     fun delete(n: Note) = launchSync { db.notes().upsert(n.copy(deleted = true, updatedAt = now())) }
+
+    /** Supplier invoices that arrived since the Invoices screen was last open (shown as a badge). */
+    val invoiceNew = MutableStateFlow(0)
+
+    fun refreshInvoiceBadge() {
+        viewModelScope.launch(Dispatchers.IO) {
+            if (prefs.serverUrl.isBlank() || prefs.token.isBlank()) { invoiceNew.value = 0; return@launch }
+            try {
+                val r = InvoiceClient.list(prefs, "open", 1, since = prefs.invoicesSeen)
+                invoiceNew.value = r.newOpen + r.newMatched
+            } catch (e: Exception) { /* offline or old server: keep what we had */ }
+        }
+    }
 
     init {
         // The old single note (stored only on this phone) becomes the first synced note.

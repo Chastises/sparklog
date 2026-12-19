@@ -50,6 +50,8 @@ import com.example.sparklog.data.jobNo
 import com.example.sparklog.data.finishDate
 import com.example.sparklog.data.Todo
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.SegmentedButton
@@ -115,6 +117,13 @@ fun SparkLogRoot(initialDay: LocalDate?, initialTab: String?, vm: MainVm = viewM
     var openJob by rememberSaveable { mutableStateOf<String?>(null) }
     var materialsJob by rememberSaveable { mutableStateOf<String?>(null) } // job id or NO_JOB
     var sub by rememberSaveable { mutableStateOf<String?>(null) } // "settings" or "admin"
+    val invoicesNew by vm.invoiceNew.collectAsState()
+    LaunchedEffect(tab, jobsSection) {
+        while (true) { // keeps the invoice badge fresh while the app is open
+            vm.refreshInvoiceBadge()
+            kotlinx.coroutines.delay(300_000)
+        }
+    }
 
     val selected = day
     if (selected != null) {
@@ -167,7 +176,10 @@ fun SparkLogRoot(initialDay: LocalDate?, initialTab: String?, vm: MainVm = viewM
                     NavigationBarItem(
                         selected = tab == i,
                         onClick = { tab = i },
-                        icon = { Icon(icon, contentDescription = label) },
+                        icon = {
+                            if (label == "Jobs" && invoicesNew > 0) BadgedBox(badge = { Badge() }) { Icon(icon, contentDescription = label) }
+                            else Icon(icon, contentDescription = label)
+                        },
                         label = { Text(label) },
                     )
                 }
@@ -198,6 +210,7 @@ fun SparkLogRoot(initialDay: LocalDate?, initialTab: String?, vm: MainVm = viewM
 @Composable
 @OptIn(ExperimentalMaterial3Api::class)
 fun JobsHub(vm: MainVm, section: Int, onSection: (Int) -> Unit, onOpenJob: (String) -> Unit, onOpenMaterials: (String) -> Unit) {
+    val invoicesNew by vm.invoiceNew.collectAsState()
     val titles = listOf("Jobs", "Customers", "Trips", "Materials", "Invoices") // indexed by section id
     val order = listOf(0, 3, 4, 2, 1) // order shown: Jobs, Materials, Invoices, Trips, Customers
     Column(Modifier.fillMaxSize()) {
@@ -208,7 +221,15 @@ fun JobsHub(vm: MainVm, section: Int, onSection: (Int) -> Unit, onOpenJob: (Stri
                     onClick = { onSection(id) },
                     shape = SegmentedButtonDefaults.itemShape(index = pos, count = order.size),
                     icon = {},
-                ) { Text(titles[id], maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelSmall) }
+                ) {
+                    if (id == 4 && invoicesNew > 0) {
+                        BadgedBox(badge = { Badge { Text(if (invoicesNew > 99) "99+" else invoicesNew.toString()) } }) {
+                            Text(titles[id], maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelSmall)
+                        }
+                    } else {
+                        Text(titles[id], maxLines = 1, softWrap = false, style = MaterialTheme.typography.labelSmall)
+                    }
+                }
             }
         }
         Box(Modifier.weight(1f).fillMaxWidth()) {
