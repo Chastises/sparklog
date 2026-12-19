@@ -14,13 +14,14 @@ Settings (environment):
 Run by hand (see `sparklog-invoices`):
   python3 bokforing.py check              test the connection, count documents by supplier and type
   python3 bokforing.py sync               run one sync into the local mirror
-  python3 bokforing.py parse-report [N]   how well the parsers read the mirrored invoices (counts, no text)
+  python3 bokforing.py parse-report [N] [--lines]   how well the parsers read the mirrored invoices (counts, no text)
   python3 bokforing.py sample FILE [N]    write the text of one invoice per supplier (max N) to FILE
 
 TLS verification is always on. Invoice text is never written to the log.
 """
 import hashlib
 import json
+import re
 import os
 import socket
 import sqlite3
@@ -250,7 +251,15 @@ def parse_pending(db, now=None, force=False):
     return len(rows)
 
 
-def parse_report(db, failures=0):
+def fingerprint(text):
+    """The first line of a document with numbers masked, e.g. 'SAMMANDRAGS-FAKTURA Anges vid betalning! Sida #'."""
+    for line in (text or "").split("\n"):
+        if line.strip():
+            return re.sub(r"\d+", "#", re.sub(r"\s+", " ", line.strip()))[:50]
+    return "(empty)"
+
+
+def parse_report(db, failures=0, with_lines=False):
     """Counts only (no invoice text): how well the parsers read the mirrored documents."""
     out = []
     rows = db.execute("SELECT COALESCE(parse_supplier, supplier, '(unknown)') AS sup, parse_status AS st, COUNT(*) AS n "
@@ -274,12 +283,27 @@ def parse_report(db, failures=0):
             refs["no reference"] += 1
     out.append("\nOrders by what the buyer reference contains:")
     out += [f"  {n:4d}  {k}" for k, n in refs.items()]
+    # what the documents we skip actually are (heading line only, numbers masked)
+    for label, cond in (("Elektroskandia documents not read as invoices", "parse_supplier = 'Elektroskandia' AND parse_status = 'skipped_unknown'"),
+                        ("Documents without a known supplier, typed invoice or unknown",
+                         "parse_status = 'skipped_supplier' AND COALESCE(parse_supplier, supplier) IS NULL AND document_type IN ('invoice', 'unknown')")):
+        kinds = {}
+        for r in db.execute(f"SELECT text FROM ext_invoices WHERE {cond}"):
+            k = fingerprint(r["text"])
+            kinds[k] = kinds.get(k, 0) + 1
+        if kinds:
+            out.append(f"\n{label} (first line, numbers masked):")
+            out += [f"  {n:4d}  {k}" for k, n in sorted(kinds.items(), key=lambda kv: -kv[1])[:12]]
     if failures:
         out.append("\nProblem documents (id, supplier, status, warnings):")
         for r in db.execute("SELECT ext_id, COALESCE(parse_supplier, supplier) AS sup, parse_status AS st, parse_warnings AS w "
                             "FROM ext_invoices WHERE parse_status IN ('mismatch','no_lines','no_totals','error') "
                             "ORDER BY ext_id DESC LIMIT ?", (failures,)):
-            out.append(f"  #{r['ext_id']}  {r['sup']}  {r['st']}  {r['w']}")
+            warns = json.loads(r["w"] or "[]")
+            if not with_lines:  # unreadable product lines are only shown when asked for
+                warns = [("unreadable line" if w.startswith("unreadable line:") else w) for w in warns]
+            out.append(f"  #{r['ext_id']}  {r['sup']}  {r['st']}")
+            out += [f"        {w}" for w in warns]
     return "\n".join(out)
 
 
@@ -448,7 +472,8 @@ def main(argv):
         db = open_db(_db_path())
         n = parse_pending(db, force=True)
         print(f"Read {n} documents with the current parsers.")
-        print(parse_report(db, int(argv[2]) if len(argv) > 2 else 15))
+        nums = [a for a in argv[2:] if a.isdigit()]
+        print(parse_report(db, int(nums[0]) if nums else 15, with_lines="--lines" in argv))
         return 0
     if cmd == "sample":
         out = argv[2] if len(argv) > 2 else "/tmp/invoice-samples.txt"

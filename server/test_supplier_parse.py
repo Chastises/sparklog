@@ -199,6 +199,11 @@ def main():
     assert bokforing.parse_pending(db, now=400) == 1
     assert db.execute("SELECT COUNT(*) FROM ext_lines").fetchone()[0] == 2  # replaced, not duplicated
     assert db.execute("SELECT parse_status FROM ext_invoices").fetchone()[0] == "mismatch"
+    db.execute("UPDATE ext_invoices SET parse_warnings = ?", ('["unreadable line: 1 FRAKT 950,00", "order 1: lines differ"]',))
+    plain = bokforing.parse_report(db, 5)
+    assert "FRAKT" not in plain and "unreadable line" in plain
+    assert "FRAKT 950,00" in bokforing.parse_report(db, 5, with_lines=True)
+    assert bokforing.fingerprint("\n   \nSAMMANDRAGS-FAKTURA   Sida 12\n") == "SAMMANDRAGS-FAKTURA Sida #"
     report = bokforing.parse_report(db, 5)
     assert "Malmbergs" in report and "mismatch" in report and "exact job number" in report
     assert "TESTPRODUKT" not in report  # the report never contains invoice text

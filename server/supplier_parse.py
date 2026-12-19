@@ -206,7 +206,7 @@ def parse_elektroskandia(text):
             elif prev is not None and raw.startswith(" ") and not re.search(EU_AMOUNT + r"\s*$", raw):
                 prev["description"] += " " + raw.strip()  # description continues on the next line
             else:
-                order["warnings"].append("a line could not be read")
+                order["warnings"].append("unreadable line: " + raw.strip()[:140])
         i = find_line(lines, r"Varunetto\s+Exp\s+Frakt")
         if i is not None:
             _, vals = nonblank_after(lines, i)
@@ -291,7 +291,7 @@ def parse_malmbergs(text):
             elif prev is not None and not re.search(EU_AMOUNT + r"\s*$", raw):
                 prev["description"] = (prev["description"] + " " + raw.strip()).strip()
             else:
-                order["warnings"].append("a line could not be read")
+                order["warnings"].append("unreadable line: " + raw.strip()[:140])
     i = find_line(lines, r"Summa före moms")
     if i is not None:
         _, vals = nonblank_after(lines, i)
@@ -356,7 +356,7 @@ def parse_ahlsell(text):
             elif re.match(r"\s*\(\*\d+\)", raw) or prev is not None:
                 continue
             else:
-                order["warnings"].append("a line could not be read")
+                order["warnings"].append("unreadable line: " + raw.strip()[:140])
     i = find_line(lines, r"Belopp exkl moms\s+Momsbelopp")
     if i is not None:
         _, vals = nonblank_after(lines, i)
