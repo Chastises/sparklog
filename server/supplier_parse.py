@@ -11,7 +11,7 @@ totals so any difference stays visible.
 import re
 from decimal import Decimal, ROUND_HALF_UP
 
-PARSE_VERSION = 2
+PARSE_VERSION = 3
 
 SUPPLIERS = ("Elektroskandia", "Malmbergs", "Ahlsell", "Hornbach")
 # only these document types may produce material costs; "unknown" only when the text itself says invoice
@@ -140,7 +140,7 @@ def blank_doc():
 
 # ---------------------------------------------------------------- Elektroskandia (Sonepar)
 
-ES_ENUM = r"E\s[0-9A-Z]{2}\s\d{3}\s\d{2}"  # E-number, e.g. "E 20 442 14" or "E MI 049 43"
+ES_ENUM = r"E\s(?:[0-9A-Z]{2}\s\d{3}\s\d{2}|\d{7})"  # E-number: "E 20 442 14", "E MI 049 43" or "E 7464995"
 ES_LINE = re.compile(
     r"^\s*(?P<qty>-?\d+(?:,\d+)?)\s+(?P<art>" + ES_ENUM + r"|\S+)\s+(?P<desc>.+?)\s+"
     r"(?P<price>" + EU_AMOUNT + r")(?:\s+(?P<rab>NTO|-?\d+(?:[.,]\d+)?))?\s+(?P<amt>" + EU_AMOUNT + r")\s*$")
@@ -151,6 +151,9 @@ def parse_elektroskandia(text):
     doc["supplier"] = "Elektroskandia"
     m = re.search(r"Fakturadatum\s+(\d{6,})", text)
     pages = re.split(r"SAMMANDRAGS-FAKTURA", text)[1:]
+    if not pages and re.search(r"KREDITNOTA|Antal\s+Artikelnr\s+Benämning", text):
+        pages = [text]  # a credit note is one page that holds both the specification and the totals
+        m = re.search(r"Fakturadatum\s+(\d{6,})", text) or re.search(r"Fakturanr/OCR[^\n]*\n\s*(\d{6,})", text)
     by_order = {}
     for page in pages:
         lines = page.split("\n")
@@ -164,7 +167,7 @@ def parse_elektroskandia(text):
         dm = re.search(r"(20\d\d-\d\d-\d\d)", page)
         if dm and not doc["invoice_date"]:
             doc["invoice_date"] = dm.group(1)
-        if "SPECIFIKATION" not in page:
+        if "SPECIFIKATION" not in page and not re.search(r"Antal\s+Artikelnr\s+Benämning", page):
             continue
         i = find_line(lines, r"Ordernr\s+Exp\.datum")
         order_no = None
@@ -194,7 +197,8 @@ def parse_elektroskandia(text):
         for raw in lines[start + 1:]:
             if re.search(r"Moms\s+\d|Varunetto\s+Exp", raw):
                 break
-            if not raw.strip() or re.match(r"\s*Lev\s+\d+", raw):
+            if (not raw.strip() or re.match(r"\s*Lev\s+\d+", raw)
+                    or re.match(r"\s*(URSPR LEVNR|I RAD FINNS|Retur\s|Avseende\s)", raw)):
                 continue
             mm = ES_LINE.match(raw)
             if mm:
@@ -210,6 +214,13 @@ def parse_elektroskandia(text):
                 prev["description"] += " " + raw.strip()  # description continues on the next line
             else:
                 order["warnings"].append("unreadable line: " + raw.strip()[:140])
+        i = find_line(lines, r"Varunetto\s+Fakt\s+Exp\s+Frakt")
+        if i is not None:  # credit note layout: goods net first, then VAT and the total
+            _, vals = nonblank_after(lines, i)
+            nums = re.findall(EU_AMOUNT, vals or "")
+            if len(nums) >= 2:
+                order["order_net_ore"] = doc["net_ore"] = ore(num_eu(nums[0]))
+                doc["vat_ore"] = ore(num_eu(nums[1]))
         i = find_line(lines, r"Varunetto\s+Exp\s+Frakt")
         if i is not None:
             _, vals = nonblank_after(lines, i)
@@ -379,11 +390,12 @@ def parse_ahlsell(text):
             else:
                 # an amount we cannot place (freight, fee, credit...): never swallowed, reported instead
                 order["warnings"].append("unreadable line: " + raw.strip()[:140])
-    i = find_line(lines, r"Belopp exkl moms\s+Momsbelopp")
-    if i is not None:
+    for i, ln in enumerate(lines):
+        if not re.search(r"Belopp exkl moms\s+Momsbelopp", ln):
+            continue
         _, vals = nonblank_after(lines, i)
         nums = re.findall(r"-?\d[\d,]*\.\d{2}", re.sub(r"(\d) (\d{3}\.)", r"\1\2", vals or ""))
-        if len(nums) >= 2:
+        if len(nums) >= 2:  # the first page prints this row empty; the last page has the amounts
             doc["net_ore"], doc["vat_ore"] = ore(num_dot(nums[-2])), ore(num_dot(nums[-1]))
     if doc["net_ore"] is None:
         doc["warnings"].append("no totals found")
@@ -408,9 +420,9 @@ def parse_hornbach(text):
     order = None
     prev = None
     for raw in lines:
-        km = re.search(r"Kassadok\.-Nr\.:\s*(\S+)", raw)
+        km = re.search(r"Kassadok\.-Nr\.:\s*(\S+)|FS nr\./datum:\s*(\S+)", raw)
         if km:
-            order = new_order(km.group(1).split("/")[0])  # one section per receipt; Hornbach prints no customer reference
+            order = new_order((km.group(1) or km.group(2)).split("/")[0])  # one section per receipt; Hornbach prints no customer reference
             doc["orders"].append(order)
             prev = None
             continue
@@ -464,6 +476,24 @@ def detect_supplier(meta_supplier, text):
     return meta_supplier
 
 
+def flip_credit(doc, doc_type, text):
+    """A credit note that prints its amounts without a minus sign must reduce the costs: make them negative."""
+    if doc_type != "credit" and not re.search(r"KREDITNOTA|KREDITFAKTURA", text):
+        return
+    lines = [l for o in doc["orders"] for l in o["lines"]]
+    if not lines or any(l["net_ore"] < 0 for l in lines) or sum(l["net_ore"] for l in lines) <= 0:
+        return  # already signed (or nothing to flip)
+    for l in lines:
+        l["net_ore"] = -l["net_ore"]
+    for o in doc["orders"]:
+        if o["order_net_ore"] is not None:
+            o["order_net_ore"] = -o["order_net_ore"]
+        o["extra_ore"] = -o["extra_ore"]
+    for k in ("net_ore", "vat_ore"):
+        if doc[k] is not None:
+            doc[k] = -doc[k]
+
+
 def parse_document(meta_supplier, doc_type, text):
     """Returns a parsed document dict. doc['status'] is one of: ok, mismatch, no_totals, no_lines,
     skipped_type (a reminder, statement, order confirmation... never a cost), skipped_supplier (not a material
@@ -476,6 +506,9 @@ def parse_document(meta_supplier, doc_type, text):
         return doc
     if (doc_type or "unknown") not in COST_TYPES:
         doc["status"] = "skipped_type"
+        return doc
+    if re.search(r"PÅMINNELSE|KONTOUTDRAG|BETALNINGSPÅMINNELSE", "\n".join((text or "").split("\n")[:12]), re.I):
+        doc["status"] = "skipped_type"  # payment reminder or statement: lists invoices, is not one
         return doc
     if (doc_type or "unknown") == "unknown" and not re.search(INVOICE_MARKERS[supplier], text or "", re.M):
         doc["status"] = "skipped_unknown"
@@ -494,5 +527,6 @@ def parse_document(meta_supplier, doc_type, text):
             if job:
                 o["job_candidates"].append({"job": job, "kind": kind, "field": r["field"]})
         doc["warnings"].extend(o["warnings"])
+    flip_credit(doc, doc_type, text or "")
     reconcile(doc)
     return doc

@@ -217,13 +217,98 @@ if __name__ == "__main__":
 
 def test_net_price_and_charge_lines():
     """NTO / NETTO (net price, no discount), letter E-numbers, spaced thousands and freight rows (synthetic)."""
-    m = sp.ES_LINE.match("1 E MI 000 01       TESTPRODUKT EN                    195,00 NTO                        195,00")
+    m = sp.ES_LINE.match("1 E MI 000 01       TESTPRODUKT EN                    123,00 NTO                        123,00")
     assert m and m["rab"] == "NTO" and m["art"] == "E MI 000 01"
-    m = sp.AH_LINE.match("1  1234567                  260101               1.00   ST         1 175.00 NETTO              1 175.00")
-    assert m and m["rab"] == "NETTO" and m["price"] == "1 175.00"
-    m = sp.MB_CHARGE.match("Frakt.........................                                                      99,00")
+    m = sp.AH_LINE.match("1  1234567                  260101               1.00   ST          1 234.00 NETTO              1 234.00")
+    assert m and m["rab"] == "NETTO" and m["price"] == "1 234.00"
+    m = sp.MB_CHARGE.match("Frakt.........................                                                      77,00")
     assert m and m["label"] == "Frakt"
     print("ok test_net_price_and_charge_lines")
 
 
 test_net_price_and_charge_lines()
+
+ES_CREDIT = """                                                       Anges vid betalning!        Sida 1
+                                                                Fakturanr/OCR            Sidantal 1
+                                                            50000001
+Sonepar Sverige AB          KREDITNOTA
+S-191 83 SOLLENTUNA             Fakturadatum
+                                     2026-01-08
+Er handläggare                                                  Beställarens referens
+TEST PERSON                          1042
+Ordernr        Exp.datum              Period                  Betalningsvillkor
+9000001        2026-01-07           202601
+Antal      Artikelnr        Benämning                                  Pris i SEK Rab               Belopp i SEK
+                   URSPR LEVNR: 1234567 01
+                                                I RAD FINNS
+                           Retur 01 117 Exp 26-01-07
+                        Avseende Faktnr 50000000
+       6 E 1234567      TESTLAMPA 12V VIT 2700K                 111,00 NTO                   666,00
+                    Moms 25.00 % beräknad på              666,00                         166,50
+
+Varunetto         Fakt  Exp    Frakt      Emb         Distr.avg   Moms       Öresutj Summa i SEK
+          666,00                                                       166,50   -0,50            832,00
+"""
+
+AH_TWO_PAGE = """                        FAKTURA                                          Sida 1
+      Godsmärke                         Betalningsvillkor               Kund IO                        Objektnummer
+      Lager                        30 Dagar                       Lager
+   Pos   Beskrivning                     Leveransdatum Levererad kvantitet    Enhet     Grundpris          Rabatt/Tillägg     Summa, netto
+          Artikelnummer                                     Restnot. kvantitet
+     1  1000001                  260101               1.00   ST            500.00  -50.0%                 250.00
+       TESTPRODUKT A                                  0.00                       -10%
+      TEST TILLVERKARE
+
+     2  1000002                  260101               2.00   ST          1 000.00 NETTO              2 000.00
+       TESTPRODUKT B                                  0.00
+        X1
+
+ Summa                     Öresutjämning                           Belopp exkl moms              Momsbelopp            Moms%
+
+                        FAKTURA                                          Sida 2
+ Summa                     Öresutjämning                           Belopp exkl moms              Momsbelopp            Moms%
+                          -0.23                                  2 250.00                 562.50
+"""
+
+HB_FS = """HORNBACH Byggmarknad AB, Varuhus: Test
+Fakturadatum:          05.07.2026
+Faktura Nr.: KOR0000000001
+   Pos    Art.nr     Benämning                                         Antal/         Enh.pris        Belopp  Moms %    Moms
+FS nr./datum: 70000001/02.07.2026  Varuhus: Test  Mottagare: Test Person  Lev. sätt: Hämtas
+    10    10000001 TESTSKIVA 2500X1197X11                          4 ST           50,00        200,00   25,00%     50,00
+    20    10000002  TESTREGEL 45X95X2500                      1 ST           30,00         30,00   25,00%      7,50
+ Totalt följesedel                                                                               230,00
+                   Summa exkl.moms                Moms %                  Moms kr    Summa inkl.moms
+                                       230,00                        25,00 %                             57,50                287,50
+ Fakturabelopp                     230,00                                --                         57,50              287,50
+"""
+
+MB_REMINDER = """                              PÅMINNELSE
+     Typ       Nummer    datum     FF-datum   Text                                Återstående belopp     Nivå               Förf Dgr
+  DMC     100001     26-01-01 26-01-01  DIS credit note                         1.000,00-    1               25
+"""
+
+
+def test_layouts_from_real_gaps():
+    d = sp.parse_document("Elektroskandia", "credit", ES_CREDIT)
+    assert d["status"] == "ok", d["warnings"]
+    assert d["net_ore"] == -66600 and d["lines_net_ore"] == -66600  # credits reduce costs
+    l = d["orders"][0]["lines"][0]
+    assert l["e_number"] == "1234567" and l["qty"] == "6" and l["net_ore"] == -66600
+    assert d["orders"][0]["job_candidates"] == [{"job": 1042, "kind": "exact", "field": "Beställarens referens"}]
+    assert d["orders"][0]["order_no"] == "9000001"
+
+    d = sp.parse_document("Ahlsell", "invoice", AH_TWO_PAGE)
+    assert d["status"] == "ok", d["warnings"]  # totals come from the page that has them
+    assert d["net_ore"] == 225000
+
+    d = sp.parse_document("Hornbach", "invoice", HB_FS)
+    assert d["status"] == "ok", d["warnings"]
+    assert d["orders"][0]["order_no"] == "70000001" and len(d["orders"][0]["lines"]) == 2
+
+    d = sp.parse_document("Malmbergs", "credit", MB_REMINDER)
+    assert d["status"] == "skipped_type"  # a payment reminder is not an invoice
+    print("ok test_layouts_from_real_gaps")
+
+
+test_layouts_from_real_gaps()

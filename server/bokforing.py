@@ -14,6 +14,7 @@ Settings (environment):
 Run by hand (see `sparklog-invoices`):
   python3 bokforing.py check              test the connection, count documents by supplier and type
   python3 bokforing.py sync               run one sync into the local mirror
+  python3 bokforing.py find TEXT          list documents containing TEXT
   python3 bokforing.py show ID            print one document's stored text
   python3 bokforing.py parse-report [N] [--lines]   how well the parsers read the mirrored invoices (counts, no text)
   python3 bokforing.py sample FILE [N]    write the text of one invoice per supplier (max N) to FILE
@@ -263,6 +264,9 @@ def fingerprint(text):
     return "(empty)"
 
 
+IGNORED_COMPANIES = {"NVS EL"}  # known, and not a material supplier
+
+
 def company_names(db, cond, top=15):
     """Company-like names (ending in AB, HB, KB...) most often found in the matching documents. Names that appear in
     most of ALL documents are the business's own and are left out."""
@@ -276,7 +280,7 @@ def company_names(db, cond, top=15):
             overall[f] = overall.get(f, 0) + 1
             if r["ext_id"] in sel:
                 here[f] = here.get(f, 0) + 1
-    rows = [(f, n) for f, n in here.items() if overall[f] < 0.4 * total]
+    rows = [(f, n) for f, n in here.items() if overall[f] < 0.4 * total and f not in IGNORED_COMPANIES]
     return [(k, n) for k, n in sorted(rows, key=lambda kv: -kv[1])[:top]]
 
 
@@ -495,6 +499,19 @@ def main(argv):
         summary = sync_once(db, client)
         print(json.dumps(summary, indent=2))
         return 1 if summary["error"] else 0
+    if cmd == "find":  # list documents whose text contains a word, to pick one for "show"
+        db = open_db(_db_path())
+        needle = " ".join(argv[2:]).strip()
+        if not needle:
+            print("Use: find TEXT")
+            return 1
+        rows = db.execute("SELECT ext_id, document_type, invoice_date, COALESCE(parse_status,'') ps FROM ext_invoices "
+                          "WHERE text LIKE ? ESCAPE '\\' ORDER BY ext_id DESC LIMIT 30",
+                          ("%" + needle.replace("%", "").replace("_", "\\_") + "%",)).fetchall()
+        for r in rows:
+            print(f"  #{r['ext_id']}  {r['document_type']}  {r['invoice_date'] or ''}  {r['ps']}")
+        print(f"{len(rows)} shown (newest first).")
+        return 0
     if cmd == "show":  # print one document's stored text, to look at a layout (it contains invoice details)
         db = open_db(_db_path())
         row = db.execute("SELECT supplier, document_type, text FROM ext_invoices WHERE ext_id = ?",
